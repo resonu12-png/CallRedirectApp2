@@ -14,19 +14,301 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Prepare project files
+      - name: Generate Android Project
         run: |
-          ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
-          if [ -n "$ZIP_FILE" ]; then
-            unzip -o "$ZIP_FILE" -x ".github/*"
-          fi
-          SETTINGS_PATH=$(find . -name "settings.gradle" | head -n 1)
-          if [ -z "$SETTINGS_PATH" ]; then
-            echo "Error: settings.gradle nahi mili!"
-            exit 1
-          fi
-          PROJ_DIR=$(dirname "$SETTINGS_PATH")
-          echo "PROJ_DIR=$PROJ_DIR" >> $GITHUB_ENV
+          rm -rf build_proj
+          mkdir -p build_proj/app/src/main/java/com/custom/callredirect
+
+          cat << 'EOF' > build_proj/settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "CallRedirectApp"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build_proj/build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          EOF
+
+          cat << 'EOF' > build_proj/app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.custom.callredirect'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.custom.callredirect"
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@android:drawable/sym_action_call"
+                  android:label="Call Redirect"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".MyCallRedirectionService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_CALL_REDIRECTION_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.telecom.CallRedirectionService" />
+                      </intent-filter>
+                  </service>
+
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/MyCallRedirectionService.java
+          package com.custom.callredirect;
+
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.telecom.CallRedirectionService;
+          import android.telecom.PhoneAccountHandle;
+
+          public class MyCallRedirectionService extends CallRedirectionService {
+
+              @Override
+              public void onPlaceCall(Uri handle, PhoneAccountHandle initialPhoneAccount, boolean allowInteractiveResponse) {
+                  SharedPreferences prefs = getSharedPreferences("redirect_prefs", MODE_PRIVATE);
+                  boolean enabled = prefs.getBoolean("enabled", false);
+                  String target = prefs.getString("target_number", "").replaceAll("\\s+", "");
+
+                  if (!enabled || target.isEmpty()) {
+                      placeCallUnmodified();
+                      return;
+                  }
+
+                  String original = (handle != null && handle.getSchemeSpecificPart() != null)
+                          ? handle.getSchemeSpecificPart().replaceAll("\\s+", "")
+                          : "";
+
+                  if (original.equals(target)) {
+                      placeCallUnmodified();
+                      return;
+                  }
+
+                  prefs.edit().putString("last_log", original + " -> " + target).apply();
+
+                  Uri targetUri = Uri.fromParts("tel", target, null);
+                  redirectCall(targetUri, initialPhoneAccount, false);
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/MainActivity.java
+          package com.custom.callredirect;
+
+          import android.app.Activity;
+          import android.app.role.RoleManager;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.CompoundButton;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+
+              private static final int REQ_ROLE = 1001;
+              private SharedPreferences prefs;
+              private TextView statusText;
+              private TextView lastLogText;
+              private EditText numberInput;
+              private Switch enableSwitch;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences("redirect_prefs", MODE_PRIVATE);
+
+                  ScrollView scrollView = new ScrollView(this);
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  int pad = (int) (20 * getResources().getDisplayMetrics().density);
+                  layout.setPadding(pad, pad, pad, pad);
+
+                  TextView title = new TextView(this);
+                  title.setText("Call Redirect Controller");
+                  title.setTextSize(22);
+                  title.setPadding(0, 0, 0, pad / 2);
+                  layout.addView(title);
+
+                  statusText = new TextView(this);
+                  statusText.setTextSize(15);
+                  statusText.setPadding(0, 0, 0, pad / 2);
+                  layout.addView(statusText);
+
+                  Button roleBtn = new Button(this);
+                  roleBtn.setText("1. Set as Default Call Redirecting App");
+                  roleBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          requestRedirectRole();
+                      }
+                  });
+                  layout.addView(roleBtn);
+
+                  TextView label = new TextView(this);
+                  label.setText("\n2. Target Number (jahan call redirect hogi):");
+                  label.setTextSize(15);
+                  layout.addView(label);
+
+                  numberInput = new EditText(this);
+                  numberInput.setHint("Jaise 198 ya apna dusra number");
+                  numberInput.setInputType(InputType.TYPE_CLASS_PHONE);
+                  numberInput.setText(prefs.getString("target_number", "198"));
+                  layout.addView(numberInput);
+
+                  enableSwitch = new Switch(this);
+                  enableSwitch.setText("3. Redirect ON / OFF");
+                  enableSwitch.setTextSize(16);
+                  enableSwitch.setPadding(0, pad / 2, 0, pad / 2);
+                  enableSwitch.setChecked(prefs.getBoolean("enabled", false));
+                  enableSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                      @Override
+                      public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                          String num = numberInput.getText().toString().replaceAll("\\s+", "");
+                          prefs.edit()
+                                  .putString("target_number", num)
+                                  .putBoolean("enabled", isChecked)
+                                  .apply();
+                          updateUI();
+                      }
+                  });
+                  layout.addView(enableSwitch);
+
+                  Button saveBtn = new Button(this);
+                  saveBtn.setText("Save Settings");
+                  saveBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          String num = numberInput.getText().toString().replaceAll("\\s+", "");
+                          boolean on = enableSwitch.isChecked();
+                          prefs.edit()
+                                  .putString("target_number", num)
+                                  .putBoolean("enabled", on)
+                                  .apply();
+                          Toast.makeText(MainActivity.this,
+                                  on ? "Saved! Redirect ON -> " + num : "Saved! Redirect OFF",
+                                  Toast.LENGTH_SHORT).show();
+                          updateUI();
+                      }
+                  });
+                  layout.addView(saveBtn);
+
+                  lastLogText = new TextView(this);
+                  lastLogText.setTextSize(14);
+                  lastLogText.setPadding(0, pad, 0, 0);
+                  layout.addView(lastLogText);
+
+                  scrollView.addView(layout);
+                  setContentView(scrollView);
+                  updateUI();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  updateUI();
+              }
+
+              private void requestRedirectRole() {
+                  RoleManager rm = getSystemService(RoleManager.class);
+                  if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_CALL_REDIRECTION)) {
+                      if (!rm.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION)) {
+                          Intent intent = rm.createRequestRoleIntent(RoleManager.ROLE_CALL_REDIRECTION);
+                          startActivityForResult(intent, REQ_ROLE);
+                      } else {
+                          Toast.makeText(this, "Ye app pehle se Default Call Redirecting App set hai.", Toast.LENGTH_SHORT).show();
+                      }
+                  } else {
+                      Toast.makeText(this, "Is device me Call Redirection role available nahi hai.", Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_ROLE) {
+                      updateUI();
+                  }
+              }
+
+              private void updateUI() {
+                  RoleManager rm = getSystemService(RoleManager.class);
+                  boolean held = rm != null && rm.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION);
+                  boolean on = prefs.getBoolean("enabled", false);
+                  String num = prefs.getString("target_number", "");
+                  statusText.setText("Default App Status: " + (held ? "ACTIVE" : "NOT SET")
+                          + "\nRedirect Mode: " + (on ? "ON (" + num + ")" : "OFF"));
+                  lastLogText.setText("Last Redirect: " + prefs.getString("last_log", "Abhi tak koi call redirect nahi hui"));
+              }
+          }
+          EOF
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -41,16 +323,18 @@ jobs:
           cache-disabled: true
 
       - name: Build Debug APK
-        working-directory: ${{ env.PROJ_DIR }}
-        run: gradle assembleDebug
+        working-directory: build_proj
+        run: gradle :app:assembleDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CallRedirect-APK
+          path: build_proj/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish APK to Releases
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          APK_PATH=$(find . -name "app-debug.apk" | head -n 1)
-          if [ -z "$APK_PATH" ]; then
-            echo "APK file nahi mili!"
-            exit 1
-          fi
-          gh release create "apk-v${{ github.run_number }}" "$APK_PATH" --title "CallRedirect APK #${{ github.run_number }}" --notes "Ready to install Debug APK"
+          gh release create "apk-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "CallRedirect APK #${{ github.run_number }}" --notes "Ready to install Debug APK"
