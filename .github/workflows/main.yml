@@ -1,4 +1,4 @@
-name: Build APK
+name: Build MockDialer APK
 
 on:
   push:
@@ -14,10 +14,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Generate Android Project
+      - name: Generate MockDialer Project
         run: |
           rm -rf build_proj
-          mkdir -p build_proj/app/src/main/java/com/custom/callredirect
+          mkdir -p build_proj/app/src/main/java/com/custom/mockdialer
 
           cat << 'EOF' > build_proj/settings.gradle
           pluginManagement {
@@ -34,7 +34,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "CallRedirectApp"
+          rootProject.name = "MockDialer"
           include ':app'
           EOF
 
@@ -55,15 +55,15 @@ jobs:
           }
 
           android {
-              namespace 'com.custom.callredirect'
+              namespace 'com.custom.mockdialer'
               compileSdk 34
 
               defaultConfig {
-                  applicationId "com.custom.callredirect"
+                  applicationId "com.custom.mockdialer"
                   minSdk 29
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 2
+                  versionName "2.0"
               }
 
               buildTypes {
@@ -86,27 +86,58 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.READ_CALL_LOG" />
+              <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
               <application
                   android:allowBackup="true"
                   android:icon="@android:drawable/sym_action_call"
-                  android:label="Call Redirect"
+                  android:label="Mock Dialer"
                   android:theme="@android:style/Theme.DeviceDefault.Light">
 
                   <activity
                       android:name=".MainActivity"
-                      android:exported="true">
+                      android:exported="true"
+                      android:launchMode="singleTask">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.DIAL" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.DIAL" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:scheme="tel" />
+                      </intent-filter>
                   </activity>
 
+                  <activity
+                      android:name=".FakeCallActivity"
+                      android:exported="false"
+                      android:launchMode="singleTop"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+                  <activity
+                      android:name=".RealCallActivity"
+                      android:exported="false"
+                      android:launchMode="singleTop"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
                   <service
-                      android:name=".MyCallRedirectionService"
+                      android:name=".MyInCallService"
                       android:exported="true"
-                      android:permission="android.permission.BIND_CALL_REDIRECTION_SERVICE">
+                      android:permission="android.permission.BIND_INCALL_SERVICE">
+                      <meta-data
+                          android:name="android.telecom.IN_CALL_SERVICE_UI"
+                          android:value="true" />
                       <intent-filter>
-                          <action android:name="android.telecom.CallRedirectionService" />
+                          <action android:name="android.telecom.InCallService" />
                       </intent-filter>
                   </service>
 
@@ -114,58 +145,482 @@ jobs:
           </manifest>
           EOF
 
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/MyCallRedirectionService.java
-          package com.custom.callredirect;
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/CallStateHolder.java
+          package com.custom.mockdialer;
 
-          import android.content.SharedPreferences;
-          import android.net.Uri;
-          import android.telecom.CallRedirectionService;
-          import android.telecom.PhoneAccountHandle;
+          import android.telecom.Call;
 
-          public class MyCallRedirectionService extends CallRedirectionService {
+          public class CallStateHolder {
+              public static Call currentRealCall = null;
+              public static String bypassNumber = "";
+              public static long bypassUntil = 0;
+              public static String pendingOriginalNumber = null;
 
-              @Override
-              public void onPlaceCall(Uri handle, PhoneAccountHandle initialPhoneAccount, boolean allowInteractiveResponse) {
-                  SharedPreferences prefs = getSharedPreferences("redirect_prefs", MODE_PRIVATE);
-                  boolean enabled = prefs.getBoolean("enabled", false);
-                  String target = prefs.getString("target_number", "").replaceAll("\\s+", "");
-
-                  if (!enabled || target.isEmpty()) {
-                      placeCallUnmodified();
-                      return;
+              public static String cleanDigits(String num) {
+                  if (num == null) return "";
+                  String digits = num.replaceAll("[^0-9]", "");
+                  if (digits.length() > 10) {
+                      return digits.substring(digits.length() - 10);
                   }
+                  return digits;
+              }
 
-                  String original = (handle != null && handle.getSchemeSpecificPart() != null)
-                          ? handle.getSchemeSpecificPart().replaceAll("\\s+", "")
-                          : "";
+              public static void setBypass(String num) {
+                  bypassNumber = cleanDigits(num);
+                  bypassUntil = System.currentTimeMillis() + 20000;
+              }
 
-                  if (original.equals(target)) {
-                      placeCallUnmodified();
-                      return;
+              public static boolean shouldBypass(String num) {
+                  if (bypassNumber.isEmpty() || System.currentTimeMillis() > bypassUntil) {
+                      return false;
                   }
-
-                  prefs.edit().putString("last_log", original + " -> " + target).apply();
-
-                  Uri targetUri = Uri.fromParts("tel", target, null);
-                  redirectCall(targetUri, initialPhoneAccount, false);
+                  return cleanDigits(num).equals(bypassNumber);
               }
           }
           EOF
 
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/MainActivity.java
-          package com.custom.callredirect;
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/MyInCallService.java
+          package com.custom.mockdialer;
 
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.telecom.Call;
+          import android.telecom.InCallService;
+
+          public class MyInCallService extends InCallService {
+
+              @Override
+              public void onCallAdded(Call call) {
+                  super.onCallAdded(call);
+
+                  SharedPreferences prefs = getSharedPreferences("mock_prefs", MODE_PRIVATE);
+                  boolean enabled = prefs.getBoolean("enabled", false);
+                  String mode = prefs.getString("mode", "FAKE_TIMER");
+                  String target = prefs.getString("target_number", "").replaceAll("\\s+", "");
+
+                  Uri handle = (call.getDetails() != null) ? call.getDetails().getHandle() : null;
+                  String rawNumber = (handle != null && handle.getSchemeSpecificPart() != null)
+                          ? handle.getSchemeSpecificPart() : "";
+
+                  int dir = (call.getDetails() != null) ? call.getDetails().getCallDirection() : Call.Details.DIRECTION_UNKNOWN;
+                  int state = call.getState();
+
+                  boolean isIncoming = (dir == Call.Details.DIRECTION_INCOMING) || (state == Call.STATE_RINGING);
+                  boolean isOutgoing = !isIncoming && (dir == Call.Details.DIRECTION_OUTGOING
+                          || state == Call.STATE_CONNECTING
+                          || state == Call.STATE_DIALING
+                          || state == Call.STATE_NEW
+                          || state == Call.STATE_SELECT_PHONE_ACCOUNT);
+
+                  if (enabled && isOutgoing && !CallStateHolder.shouldBypass(rawNumber)) {
+                      // Cancel real SIM call immediately before network rings customer
+                      call.disconnect();
+
+                      if ("REDIRECT".equals(mode) && !target.isEmpty()) {
+                          prefs.edit().putString("last_log", "Redirected: " + rawNumber + " -> " + target).apply();
+                          CallStateHolder.setBypass(target);
+                          CallStateHolder.pendingOriginalNumber = rawNumber;
+                          new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                              @Override
+                              public void run() {
+                                  try {
+                                      Intent callIntent = new Intent(Intent.ACTION_CALL, Uri.fromParts("tel", target, null));
+                                      callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                      startActivity(callIntent);
+                                  } catch (Exception ignored) {
+                                  }
+                              }
+                          }, 500);
+                      } else {
+                          prefs.edit().putString("last_log", "Fake Timer: " + rawNumber).apply();
+                          Intent fakeIntent = new Intent(this, FakeCallActivity.class);
+                          fakeIntent.putExtra("number", rawNumber);
+                          fakeIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                          startActivity(fakeIntent);
+                      }
+                      return;
+                  }
+
+                  // Normal call, incoming call, or bypassed redirect call
+                  CallStateHolder.currentRealCall = call;
+                  Intent realIntent = new Intent(this, RealCallActivity.class);
+                  realIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  startActivity(realIntent);
+              }
+
+              @Override
+              public void onCallRemoved(Call call) {
+                  super.onCallRemoved(call);
+                  if (CallStateHolder.currentRealCall == call) {
+                      CallStateHolder.currentRealCall = null;
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/FakeCallActivity.java
+          package com.custom.mockdialer;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.CallLog;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.util.Locale;
+
+          public class FakeCallActivity extends Activity {
+
+              private String number;
+              private long startTimeMs;
+              private boolean finished = false;
+              private TextView timerText;
+              private Handler handler = new Handler(Looper.getMainLooper());
+
+              private final Runnable ticker = new Runnable() {
+                  @Override
+                  public void run() {
+                      long sec = (System.currentTimeMillis() - startTimeMs) / 1000;
+                      timerText.setText(String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60));
+                      handler.postDelayed(this, 1000);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  number = getIntent().getStringExtra("number");
+                  if (number == null || number.isEmpty()) {
+                      number = "Unknown";
+                  }
+                  startTimeMs = System.currentTimeMillis();
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER_HORIZONTAL);
+                  root.setBackgroundColor(Color.parseColor("#121820"));
+                  int pad = (int) (32 * getResources().getDisplayMetrics().density);
+                  root.setPadding(pad, pad * 2, pad, pad * 2);
+
+                  TextView badge = new TextView(this);
+                  badge.setText("CONNECTED (NO REAL CALL)");
+                  badge.setTextColor(Color.parseColor("#4CAF50"));
+                  badge.setTextSize(14);
+                  badge.setGravity(Gravity.CENTER);
+                  root.addView(badge);
+
+                  TextView numText = new TextView(this);
+                  numText.setText(number);
+                  numText.setTextColor(Color.WHITE);
+                  numText.setTextSize(30);
+                  numText.setGravity(Gravity.CENTER);
+                  numText.setPadding(0, pad / 2, 0, pad / 3);
+                  root.addView(numText);
+
+                  timerText = new TextView(this);
+                  timerText.setText("00:00");
+                  timerText.setTextColor(Color.parseColor("#B0BEC5"));
+                  timerText.setTextSize(26);
+                  timerText.setGravity(Gravity.CENTER);
+                  timerText.setPadding(0, 0, 0, pad * 3);
+                  root.addView(timerText);
+
+                  Button endBtn = new Button(this);
+                  endBtn.setText("END CALL & SAVE LOG");
+                  endBtn.setBackgroundColor(Color.parseColor("#D32F2F"));
+                  endBtn.setTextColor(Color.WHITE);
+                  endBtn.setTextSize(18);
+                  endBtn.setPadding(pad, pad / 2, pad, pad / 2);
+                  endBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          endCallAndFinish();
+                      }
+                  });
+                  root.addView(endBtn);
+
+                  setContentView(root);
+                  handler.post(ticker);
+              }
+
+              private void endCallAndFinish() {
+                  if (finished) return;
+                  finished = true;
+                  handler.removeCallbacks(ticker);
+
+                  long durationSec = Math.max(1, (System.currentTimeMillis() - startTimeMs) / 1000);
+                  boolean logged = updateOrInsertCallLog(number, startTimeMs, durationSec);
+                  Toast.makeText(this,
+                          logged ? "Saved " + durationSec + "s to Call Log" : "Call Log permission missing",
+                          Toast.LENGTH_SHORT).show();
+                  finish();
+              }
+
+              private boolean updateOrInsertCallLog(String rawNum, long startMs, long durationSec) {
+                  if (checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+                      return false;
+                  }
+                  try {
+                      String targetClean = CallStateHolder.cleanDigits(rawNum);
+                      long updatedId = -1;
+
+                      if (checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
+                          Cursor c = getContentResolver().query(
+                                  CallLog.Calls.CONTENT_URI,
+                                  new String[]{CallLog.Calls._ID, CallLog.Calls.NUMBER},
+                                  CallLog.Calls.DATE + " >= ?",
+                                  new String[]{String.valueOf(startMs - 15000)},
+                                  CallLog.Calls.DATE + " DESC"
+                          );
+                          if (c != null) {
+                              while (c.moveToNext()) {
+                                  String cNum = c.getString(1);
+                                  if (CallStateHolder.cleanDigits(cNum).equals(targetClean)) {
+                                      updatedId = c.getLong(0);
+                                      break;
+                                  }
+                              }
+                              c.close();
+                          }
+                      }
+
+                      if (updatedId != -1) {
+                          ContentValues cv = new ContentValues();
+                          cv.put(CallLog.Calls.DURATION, durationSec);
+                          cv.put(CallLog.Calls.DATE, startMs);
+                          getContentResolver().update(
+                                  CallLog.Calls.CONTENT_URI,
+                                  cv,
+                                  CallLog.Calls._ID + " = ?",
+                                  new String[]{String.valueOf(updatedId)}
+                          );
+                      } else {
+                          ContentValues cv = new ContentValues();
+                          cv.put(CallLog.Calls.NUMBER, rawNum);
+                          cv.put(CallLog.Calls.DATE, startMs);
+                          cv.put(CallLog.Calls.DURATION, durationSec);
+                          cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
+                          cv.put(CallLog.Calls.NEW, 1);
+                          getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
+                      }
+                      return true;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  endCallAndFinish();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  super.onDestroy();
+                  handler.removeCallbacks(ticker);
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/RealCallActivity.java
+          package com.custom.mockdialer;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.CallLog;
+          import android.telecom.Call;
+          import android.telecom.VideoProfile;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import java.util.Locale;
+
+          public class RealCallActivity extends Activity {
+
+              private Call activeCall;
+              private TextView stateText;
+              private Button answerBtn;
+              private long activeStartMs = 0;
+              private Handler handler = new Handler(Looper.getMainLooper());
+
+              private final Runnable ticker = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (activeStartMs > 0) {
+                          long sec = (System.currentTimeMillis() - activeStartMs) / 1000;
+                          stateText.setText(String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60));
+                          handler.postDelayed(this, 1000);
+                      }
+                  }
+              };
+
+              private final Call.Callback callCallback = new Call.Callback() {
+                  @Override
+                  public void onStateChanged(Call call, int state) {
+                      updateStateUI(state);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  activeCall = CallStateHolder.currentRealCall;
+                  if (activeCall == null) {
+                      finish();
+                      return;
+                  }
+
+                  Uri handle = (activeCall.getDetails() != null) ? activeCall.getDetails().getHandle() : null;
+                  String num = (handle != null && handle.getSchemeSpecificPart() != null)
+                          ? handle.getSchemeSpecificPart() : "Call";
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER_HORIZONTAL);
+                  root.setBackgroundColor(Color.parseColor("#1E1E1E"));
+                  int pad = (int) (32 * getResources().getDisplayMetrics().density);
+                  root.setPadding(pad, pad * 2, pad, pad * 2);
+
+                  TextView numText = new TextView(this);
+                  numText.setText(num);
+                  numText.setTextColor(Color.WHITE);
+                  numText.setTextSize(28);
+                  numText.setGravity(Gravity.CENTER);
+                  root.addView(numText);
+
+                  stateText = new TextView(this);
+                  stateText.setTextColor(Color.LTGRAY);
+                  stateText.setTextSize(20);
+                  stateText.setGravity(Gravity.CENTER);
+                  stateText.setPadding(0, pad / 2, 0, pad * 2);
+                  root.addView(stateText);
+
+                  answerBtn = new Button(this);
+                  answerBtn.setText("ANSWER");
+                  answerBtn.setBackgroundColor(Color.parseColor("#2E7D32"));
+                  answerBtn.setTextColor(Color.WHITE);
+                  answerBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          if (activeCall != null) {
+                              activeCall.answer(VideoProfile.STATE_AUDIO_ONLY);
+                          }
+                      }
+                  });
+                  root.addView(answerBtn);
+
+                  Button endBtn = new Button(this);
+                  endBtn.setText("END CALL");
+                  endBtn.setBackgroundColor(Color.parseColor("#C62828"));
+                  endBtn.setTextColor(Color.WHITE);
+                  endBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          if (activeCall != null) {
+                              if (activeCall.getState() == Call.STATE_RINGING) {
+                                  activeCall.reject(false, null);
+                              } else {
+                                  activeCall.disconnect();
+                              }
+                          }
+                      }
+                  });
+                  root.addView(endBtn);
+
+                  setContentView(root);
+                  activeCall.registerCallback(callCallback);
+                  updateStateUI(activeCall.getState());
+              }
+
+              private void updateStateUI(int state) {
+                  if (state == Call.STATE_RINGING) {
+                      stateText.setText("Incoming Call...");
+                      answerBtn.setVisibility(View.VISIBLE);
+                  } else if (state == Call.STATE_ACTIVE) {
+                      answerBtn.setVisibility(View.GONE);
+                      if (activeStartMs == 0) {
+                          activeStartMs = System.currentTimeMillis();
+                          handler.post(ticker);
+                      }
+                  } else if (state == Call.STATE_DISCONNECTED) {
+                      handler.removeCallbacks(ticker);
+                      stateText.setText("Call Ended");
+                      if (CallStateHolder.pendingOriginalNumber != null && activeStartMs > 0) {
+                          long dur = Math.max(1, (System.currentTimeMillis() - activeStartMs) / 1000);
+                          if (checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
+                              try {
+                                  ContentValues cv = new ContentValues();
+                                  cv.put(CallLog.Calls.NUMBER, CallStateHolder.pendingOriginalNumber);
+                                  cv.put(CallLog.Calls.DATE, activeStartMs);
+                                  cv.put(CallLog.Calls.DURATION, dur);
+                                  cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
+                                  cv.put(CallLog.Calls.NEW, 1);
+                                  getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
+                              } catch (Exception ignored) {
+                              }
+                          }
+                          CallStateHolder.pendingOriginalNumber = null;
+                      }
+                      finish();
+                  } else {
+                      answerBtn.setVisibility(View.GONE);
+                      stateText.setText("Dialing...");
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  super.onDestroy();
+                  handler.removeCallbacks(ticker);
+                  if (activeCall != null) {
+                      activeCall.unregisterCallback(callCallback);
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/MainActivity.java
+          package com.custom.mockdialer;
+
+          import android.Manifest;
           import android.app.Activity;
           import android.app.role.RoleManager;
           import android.content.Intent;
           import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
           import android.os.Bundle;
+          import android.provider.Settings;
           import android.text.InputType;
           import android.view.View;
           import android.widget.Button;
           import android.widget.CompoundButton;
           import android.widget.EditText;
           import android.widget.LinearLayout;
+          import android.widget.RadioButton;
+          import android.widget.RadioGroup;
           import android.widget.ScrollView;
           import android.widget.Switch;
           import android.widget.TextView;
@@ -174,69 +629,117 @@ jobs:
           public class MainActivity extends Activity {
 
               private static final int REQ_ROLE = 1001;
+              private static final int REQ_PERMS = 1002;
               private SharedPreferences prefs;
               private TextView statusText;
               private TextView lastLogText;
               private EditText numberInput;
               private Switch enableSwitch;
+              private RadioButton radioFake;
+              private RadioButton radioRedirect;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  prefs = getSharedPreferences("redirect_prefs", MODE_PRIVATE);
+                  prefs = getSharedPreferences("mock_prefs", MODE_PRIVATE);
+
+                  if (handleDialIntent(getIntent())) {
+                      return;
+                  }
 
                   ScrollView scrollView = new ScrollView(this);
                   LinearLayout layout = new LinearLayout(this);
                   layout.setOrientation(LinearLayout.VERTICAL);
-                  int pad = (int) (20 * getResources().getDisplayMetrics().density);
+                  int pad = (int) (18 * getResources().getDisplayMetrics().density);
                   layout.setPadding(pad, pad, pad, pad);
 
                   TextView title = new TextView(this);
-                  title.setText("Call Redirect Controller");
+                  title.setText("Mock Dialer Controller");
                   title.setTextSize(22);
-                  title.setPadding(0, 0, 0, pad / 2);
                   layout.addView(title);
 
                   statusText = new TextView(this);
-                  statusText.setTextSize(15);
-                  statusText.setPadding(0, 0, 0, pad / 2);
+                  statusText.setTextSize(14);
+                  statusText.setPadding(0, pad / 2, 0, pad / 2);
                   layout.addView(statusText);
 
                   Button roleBtn = new Button(this);
-                  roleBtn.setText("1. Set as Default Call Redirecting App");
+                  roleBtn.setText("1. Set as Default Phone App");
                   roleBtn.setOnClickListener(new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
-                          requestRedirectRole();
+                          requestDialerRole();
                       }
                   });
                   layout.addView(roleBtn);
 
-                  TextView label = new TextView(this);
-                  label.setText("\n2. Target Number (jahan call redirect hogi):");
-                  label.setTextSize(15);
-                  layout.addView(label);
+                  Button permBtn = new Button(this);
+                  permBtn.setText("2. Allow Call Log & Phone Permissions");
+                  permBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          requestPermissions(new String[]{
+                                  Manifest.permission.CALL_PHONE,
+                                  Manifest.permission.READ_CALL_LOG,
+                                  Manifest.permission.WRITE_CALL_LOG,
+                                  Manifest.permission.READ_PHONE_STATE
+                          }, REQ_PERMS);
+                      }
+                  });
+                  layout.addView(permBtn);
+
+                  Button overlayBtn = new Button(this);
+                  overlayBtn.setText("3. Allow Display Over Other Apps");
+                  overlayBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName()));
+                          startActivity(intent);
+                      }
+                  });
+                  layout.addView(overlayBtn);
+
+                  TextView modeLabel = new TextView(this);
+                  modeLabel.setText("\n4. Select Mode:");
+                  modeLabel.setTextSize(15);
+                  layout.addView(modeLabel);
+
+                  RadioGroup group = new RadioGroup(this);
+                  radioFake = new RadioButton(this);
+                  radioFake.setText("Instant Fake Timer (No Call + Auto Call Log)");
+                  radioRedirect = new RadioButton(this);
+                  radioRedirect.setText("Redirect to Target Number");
+                  group.addView(radioFake);
+                  group.addView(radioRedirect);
+                  String savedMode = prefs.getString("mode", "FAKE_TIMER");
+                  if ("REDIRECT".equals(savedMode)) {
+                      radioRedirect.setChecked(true);
+                  } else {
+                      radioFake.setChecked(true);
+                  }
+                  layout.addView(group);
+
+                  TextView numLabel = new TextView(this);
+                  numLabel.setText("\nTarget Number (only for Redirect mode):");
+                  numLabel.setTextSize(14);
+                  layout.addView(numLabel);
 
                   numberInput = new EditText(this);
-                  numberInput.setHint("Jaise 198 ya apna dusra number");
+                  numberInput.setHint("e.g. 9939784843 or 18008899999");
                   numberInput.setInputType(InputType.TYPE_CLASS_PHONE);
-                  numberInput.setText(prefs.getString("target_number", "198"));
+                  numberInput.setText(prefs.getString("target_number", ""));
                   layout.addView(numberInput);
 
                   enableSwitch = new Switch(this);
-                  enableSwitch.setText("3. Redirect ON / OFF");
+                  enableSwitch.setText("5. Active ON / OFF");
                   enableSwitch.setTextSize(16);
                   enableSwitch.setPadding(0, pad / 2, 0, pad / 2);
                   enableSwitch.setChecked(prefs.getBoolean("enabled", false));
                   enableSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                       @Override
                       public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                          String num = numberInput.getText().toString().replaceAll("\\s+", "");
-                          prefs.edit()
-                                  .putString("target_number", num)
-                                  .putBoolean("enabled", isChecked)
-                                  .apply();
-                          updateUI();
+                          saveSettings(false);
                       }
                   });
                   layout.addView(enableSwitch);
@@ -246,23 +749,24 @@ jobs:
                   saveBtn.setOnClickListener(new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
-                          String num = numberInput.getText().toString().replaceAll("\\s+", "");
-                          boolean on = enableSwitch.isChecked();
-                          prefs.edit()
-                                  .putString("target_number", num)
-                                  .putBoolean("enabled", on)
-                                  .apply();
-                          Toast.makeText(MainActivity.this,
-                                  on ? "Saved! Redirect ON -> " + num : "Saved! Redirect OFF",
-                                  Toast.LENGTH_SHORT).show();
-                          updateUI();
+                          saveSettings(true);
                       }
                   });
                   layout.addView(saveBtn);
 
+                  Button switchBackBtn = new Button(this);
+                  switchBackBtn.setText("Switch Back to Normal Dialer (ODialer)");
+                  switchBackBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+                      }
+                  });
+                  layout.addView(switchBackBtn);
+
                   lastLogText = new TextView(this);
                   lastLogText.setTextSize(14);
-                  lastLogText.setPadding(0, pad, 0, 0);
+                  lastLogText.setPadding(0, pad / 2, 0, 0);
                   layout.addView(lastLogText);
 
                   scrollView.addView(layout);
@@ -271,41 +775,96 @@ jobs:
               }
 
               @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  handleDialIntent(intent);
+              }
+
+              private boolean handleDialIntent(Intent intent) {
+                  if (intent == null || !Intent.ACTION_DIAL.equals(intent.getAction())) {
+                      return false;
+                  }
+                  Uri data = intent.getData();
+                  if (data == null || !"tel".equals(data.getScheme())) {
+                      return false;
+                  }
+                  boolean enabled = prefs.getBoolean("enabled", false);
+                  if (!enabled) {
+                      return false;
+                  }
+                  String rawNumber = data.getSchemeSpecificPart();
+                  String mode = prefs.getString("mode", "FAKE_TIMER");
+                  String target = prefs.getString("target_number", "").replaceAll("\\s+", "");
+
+                  if ("REDIRECT".equals(mode) && !target.isEmpty()) {
+                      prefs.edit().putString("last_log", "Dial Redirect: " + rawNumber + " -> " + target).apply();
+                      CallStateHolder.setBypass(target);
+                      CallStateHolder.pendingOriginalNumber = rawNumber;
+                      try {
+                          Intent callIntent = new Intent(Intent.ACTION_CALL, Uri.fromParts("tel", target, null));
+                          startActivity(callIntent);
+                      } catch (Exception e) {
+                          Toast.makeText(this, "Grant Phone permission first", Toast.LENGTH_SHORT).show();
+                      }
+                  } else {
+                      prefs.edit().putString("last_log", "Dial Fake Timer: " + rawNumber).apply();
+                      Intent fakeIntent = new Intent(this, FakeCallActivity.class);
+                      fakeIntent.putExtra("number", rawNumber);
+                      startActivity(fakeIntent);
+                  }
+                  finish();
+                  return true;
+              }
+
+              private void saveSettings(boolean showToast) {
+                  String mode = radioRedirect.isChecked() ? "REDIRECT" : "FAKE_TIMER";
+                  String num = numberInput.getText().toString().replaceAll("\\s+", "");
+                  boolean on = enableSwitch.isChecked();
+                  prefs.edit()
+                          .putString("mode", mode)
+                          .putString("target_number", num)
+                          .putBoolean("enabled", on)
+                          .apply();
+                  if (showToast) {
+                      Toast.makeText(this, "Saved! Status: " + (on ? "ON (" + mode + ")" : "OFF"), Toast.LENGTH_SHORT).show();
+                  }
+                  updateUI();
+              }
+
+              private void requestDialerRole() {
+                  RoleManager rm = getSystemService(RoleManager.class);
+                  if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+                      if (!rm.isRoleHeld(RoleManager.ROLE_DIALER)) {
+                          startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER), REQ_ROLE);
+                      } else {
+                          Toast.makeText(this, "Already Default Phone App!", Toast.LENGTH_SHORT).show();
+                      }
+                  } else {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+                  }
+              }
+
+              @Override
               protected void onResume() {
                   super.onResume();
                   updateUI();
               }
 
-              private void requestRedirectRole() {
-                  RoleManager rm = getSystemService(RoleManager.class);
-                  if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_CALL_REDIRECTION)) {
-                      if (!rm.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION)) {
-                          Intent intent = rm.createRequestRoleIntent(RoleManager.ROLE_CALL_REDIRECTION);
-                          startActivityForResult(intent, REQ_ROLE);
-                      } else {
-                          Toast.makeText(this, "Ye app pehle se Default Call Redirecting App set hai.", Toast.LENGTH_SHORT).show();
-                      }
-                  } else {
-                      Toast.makeText(this, "Is device me Call Redirection role available nahi hai.", Toast.LENGTH_LONG).show();
-                  }
-              }
-
-              @Override
-              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-                  super.onActivityResult(requestCode, resultCode, data);
-                  if (requestCode == REQ_ROLE) {
-                      updateUI();
-                  }
-              }
-
               private void updateUI() {
+                  if (statusText == null) return;
                   RoleManager rm = getSystemService(RoleManager.class);
-                  boolean held = rm != null && rm.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION);
+                  boolean isDefault = rm != null && rm.isRoleHeld(RoleManager.ROLE_DIALER);
+                  boolean hasLogPerm = checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
+                  boolean hasOverlay = Settings.canDrawOverlays(this);
                   boolean on = prefs.getBoolean("enabled", false);
-                  String num = prefs.getString("target_number", "");
-                  statusText.setText("Default App Status: " + (held ? "ACTIVE" : "NOT SET")
-                          + "\nRedirect Mode: " + (on ? "ON (" + num + ")" : "OFF"));
-                  lastLogText.setText("Last Redirect: " + prefs.getString("last_log", "Abhi tak koi call redirect nahi hui"));
+
+                  statusText.setText(
+                          "Default Phone App: " + (isDefault ? "ACTIVE" : "NOT SET") +
+                          "\nCall Log Permission: " + (hasLogPerm ? "ALLOWED" : "NOT ALLOWED") +
+                          "\nOverlay Permission: " + (hasOverlay ? "ALLOWED" : "NOT ALLOWED") +
+                          "\nStatus: " + (on ? "ON" : "OFF")
+                  );
+                  lastLogText.setText("Last Activity: " + prefs.getString("last_log", "None"));
               }
           }
           EOF
@@ -329,7 +888,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CallRedirect-APK
+          name: MockDialer-APK
           path: build_proj/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish APK to Releases
@@ -337,4 +896,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "apk-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "CallRedirect APK #${{ github.run_number }}" --notes "Ready to install Debug APK"
+          gh release create "mockdialer-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "MockDialer APK #${{ github.run_number }}" --notes "Ready to install Mock Dialer APK"
