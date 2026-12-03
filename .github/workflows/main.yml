@@ -1,4 +1,4 @@
-name: Build CallRedirect v6 APK
+name: Build CallRedirect v7 APK
 
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Generate CallRedirect v6 Project
+      - name: Generate CallRedirect v7 Project
         run: |
           rm -rf build_proj
           mkdir -p build_proj/app/src/main/java/com/custom/callredirect
@@ -34,7 +34,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "CallRedirectV6"
+          rootProject.name = "CallRedirectV7"
           include ':app'
           EOF
 
@@ -62,8 +62,8 @@ jobs:
                   applicationId "com.custom.callredirect"
                   minSdk 29
                   targetSdk 33
-                  versionCode 6
-                  versionName "6.0"
+                  versionCode 7
+                  versionName "7.0"
               }
 
               buildTypes {
@@ -89,7 +89,6 @@ jobs:
               <uses-permission android:name="android.permission.READ_CALL_LOG" />
               <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
               <uses-permission android:name="android.permission.READ_PHONE_STATE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
               <application
                   android:allowBackup="true"
@@ -114,10 +113,6 @@ jobs:
                           <action android:name="android.telecom.CallRedirectionService" />
                       </intent-filter>
                   </service>
-
-                  <service
-                      android:name=".CallMonitorService"
-                      android:exported="false" />
 
                   <receiver
                       android:name=".PhoneStateReceiver"
@@ -296,7 +291,7 @@ jobs:
                               );
                           } catch (Exception ignored) {
                           }
-                      } else {
+                      } else if (finalCleanup) {
                           ContentValues cv = new ContentValues();
                           cv.put(CallLog.Calls.NUMBER, st.origNumber);
                           cv.put(CallLog.Calls.DATE, st.startMs);
@@ -325,107 +320,9 @@ jobs:
                       }
 
                       SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                      prefs.edit().putString("last_fix", st.origNumber + " (" + actualDuration + "s saved)").apply();
+                      prefs.edit().putString("last_fix", st.origNumber + " (" + actualDuration + "s, row=" + origRowId + ")").commit();
                   } catch (Exception ignored) {
                   }
-              }
-          }
-          EOF
-
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/CallMonitorService.java
-          package com.custom.callredirect;
-
-          import android.app.Notification;
-          import android.app.NotificationChannel;
-          import android.app.NotificationManager;
-          import android.app.Service;
-          import android.content.Intent;
-          import android.os.Handler;
-          import android.os.IBinder;
-          import android.os.Looper;
-
-          public class CallMonitorService extends Service {
-
-              private static final String CHANNEL_ID = "call_redirect_monitor";
-              private final Handler handler = new Handler(Looper.getMainLooper());
-
-              private final Runnable timeoutStop = new Runnable() {
-                  @Override
-                  public void run() {
-                      stopForeground(true);
-                      stopSelf();
-                  }
-              };
-
-              @Override
-              public void onCreate() {
-                  super.onCreate();
-                  NotificationManager nm = getSystemService(NotificationManager.class);
-                  if (nm != null) {
-                      NotificationChannel ch = new NotificationChannel(
-                              CHANNEL_ID, "Call Redirect Monitor", NotificationManager.IMPORTANCE_LOW);
-                      nm.createNotificationChannel(ch);
-                  }
-                  Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                          .setContentTitle("Call Redirect Active")
-                          .setContentText("Monitoring call log sync...")
-                          .setSmallIcon(android.R.drawable.sym_action_call)
-                          .build();
-                  startForeground(101, notif);
-              }
-
-              @Override
-              public int onStartCommand(Intent intent, int flags, int startId) {
-                  handler.removeCallbacks(timeoutStop);
-                  if (intent != null && "ACTION_CLEANUP".equals(intent.getAction())) {
-                      final RedirectState st = RedirectState.loadActive(this);
-                      if (st != null) {
-                          long base = (st.offhookMs > 0L) ? st.offhookMs : st.startMs;
-                          final long dur = Math.max(1L, (System.currentTimeMillis() - base) / 1000L);
-                          CallLogFixer.syncCustomerCallLog(this, st, dur, false);
-
-                          handler.postDelayed(new Runnable() {
-                              @Override
-                              public void run() {
-                                  CallLogFixer.syncCustomerCallLog(CallMonitorService.this, st, dur, true);
-                              }
-                          }, 250);
-
-                          handler.postDelayed(new Runnable() {
-                              @Override
-                              public void run() {
-                                  CallLogFixer.syncCustomerCallLog(CallMonitorService.this, st, dur, true);
-                              }
-                          }, 650);
-
-                          handler.postDelayed(new Runnable() {
-                              @Override
-                              public void run() {
-                                  CallLogFixer.syncCustomerCallLog(CallMonitorService.this, st, dur, true);
-                                  RedirectState.clear(CallMonitorService.this);
-                                  stopForeground(true);
-                                  stopSelf();
-                              }
-                          }, 1200);
-                      } else {
-                          stopForeground(true);
-                          stopSelf();
-                      }
-                  } else {
-                      handler.postDelayed(timeoutStop, 90000);
-                  }
-                  return START_NOT_STICKY;
-              }
-
-              @Override
-              public IBinder onBind(Intent intent) {
-                  return null;
-              }
-
-              @Override
-              public void onDestroy() {
-                  handler.removeCallbacks(timeoutStop);
-                  super.onDestroy();
               }
           }
           EOF
@@ -437,6 +334,7 @@ jobs:
           import android.content.Context;
           import android.content.Intent;
           import android.telephony.TelephonyManager;
+          import java.util.concurrent.Executors;
 
           public class PhoneStateReceiver extends BroadcastReceiver {
 
@@ -449,18 +347,29 @@ jobs:
                   if (TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state)) {
                       RedirectState.markOffhookIfNeeded(context);
                   } else if (TelephonyManager.EXTRA_STATE_IDLE.equals(state)) {
-                      RedirectState st = RedirectState.loadActive(context);
+                      final RedirectState st = RedirectState.loadActive(context);
                       if (st != null) {
+                          final Context appCtx = context.getApplicationContext();
+                          final PendingResult pendingResult = goAsync();
                           long base = (st.offhookMs > 0L) ? st.offhookMs : st.startMs;
-                          long dur = Math.max(1L, (System.currentTimeMillis() - base) / 1000L);
-                          CallLogFixer.syncCustomerCallLog(context, st, dur, false);
+                          final long dur = Math.max(1L, (System.currentTimeMillis() - base) / 1000L);
 
-                          try {
-                              Intent svc = new Intent(context, CallMonitorService.class);
-                              svc.setAction("ACTION_CLEANUP");
-                              context.startForegroundService(svc);
-                          } catch (Exception ignored) {
-                          }
+                          Executors.newSingleThreadExecutor().execute(new Runnable() {
+                              @Override
+                              public void run() {
+                                  try {
+                                      CallLogFixer.syncCustomerCallLog(appCtx, st, dur, false);
+                                      Thread.sleep(450);
+                                      CallLogFixer.syncCustomerCallLog(appCtx, st, dur, true);
+                                      Thread.sleep(800);
+                                      CallLogFixer.syncCustomerCallLog(appCtx, st, dur, true);
+                                      RedirectState.clear(appCtx);
+                                  } catch (Exception ignored) {
+                                  } finally {
+                                      pendingResult.finish();
+                                  }
+                              }
+                          });
                       }
                   }
               }
@@ -470,7 +379,6 @@ jobs:
           cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/MyCallRedirectionService.java
           package com.custom.callredirect;
 
-          import android.content.Intent;
           import android.content.SharedPreferences;
           import android.net.Uri;
           import android.telecom.CallRedirectionService;
@@ -512,14 +420,8 @@ jobs:
 
                   RedirectState.savePending(this, original, target, System.currentTimeMillis(), comp, accId);
 
-                  try {
-                      Intent svc = new Intent(this, CallMonitorService.class);
-                      startForegroundService(svc);
-                  } catch (Exception ignored) {
-                  }
-
                   String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
-                  prefs.edit().putString("last_log", timeStr + " | " + original + " -> " + target).apply();
+                  prefs.edit().putString("last_log", timeStr + " | " + original + " -> " + target).commit();
 
                   Uri targetUri = Uri.fromParts("tel", target, null);
                   redirectCall(targetUri, initialPhoneAccount, false);
@@ -536,7 +438,9 @@ jobs:
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
+          import android.database.Cursor;
           import android.os.Bundle;
+          import android.provider.CallLog;
           import android.provider.Settings;
           import android.text.InputType;
           import android.view.View;
@@ -571,7 +475,7 @@ jobs:
                   layout.setPadding(pad, pad, pad, pad);
 
                   TextView title = new TextView(this);
-                  title.setText("Call Redirect v6 (Lock + Log Fix)");
+                  title.setText("Call Redirect v7 (goAsync Fix)");
                   title.setTextSize(21);
                   title.setPadding(0, 0, 0, pad / 2);
                   layout.addView(title);
@@ -654,7 +558,7 @@ jobs:
                   layout.addView(saveBtn);
 
                   lastLogText = new TextView(this);
-                  lastLogText.setTextSize(14);
+                  lastLogText.setTextSize(13);
                   lastLogText.setPadding(0, pad, 0, 0);
                   layout.addView(lastLogText);
 
@@ -695,6 +599,37 @@ jobs:
                   updateUI();
               }
 
+              private String getTopCallLogInfo() {
+                  if (checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+                      return "No permission";
+                  }
+                  try {
+                      Cursor c = getContentResolver().query(
+                              CallLog.Calls.CONTENT_URI,
+                              null,
+                              null,
+                              null,
+                              CallLog.Calls.DATE + " DESC"
+                      );
+                      if (c != null && c.moveToFirst()) {
+                          int idxNum = c.getColumnIndex(CallLog.Calls.NUMBER);
+                          int idxDur = c.getColumnIndex(CallLog.Calls.DURATION);
+                          int idxType = c.getColumnIndex(CallLog.Calls.TYPE);
+                          int idxVia = c.getColumnIndex("via_number");
+                          String num = idxNum >= 0 ? c.getString(idxNum) : "?";
+                          String dur = idxDur >= 0 ? c.getString(idxDur) : "?";
+                          String type = idxType >= 0 ? c.getString(idxType) : "?";
+                          String via = idxVia >= 0 ? c.getString(idxVia) : "none";
+                          c.close();
+                          return "Num=" + num + " | Dur=" + dur + "s | Type=" + type + " | Via=" + via;
+                      }
+                      if (c != null) c.close();
+                  } catch (Exception e) {
+                      return "Err: " + e.getMessage();
+                  }
+                  return "Empty";
+              }
+
               private void updateUI() {
                   RoleManager rm = getSystemService(RoleManager.class);
                   boolean held = rm != null && rm.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION);
@@ -706,7 +641,8 @@ jobs:
                           + "\nPermissions (Log & Phone): " + ((hasLog && hasPhone) ? "ALLOWED" : "NOT ALLOWED")
                           + "\nRedirect Mode: " + (on ? "ON (" + num + ")" : "OFF"));
                   lastLogText.setText("Last Redirect: " + prefs.getString("last_log", "None")
-                          + "\nLast Log Fix: " + prefs.getString("last_fix", "None"));
+                          + "\nLast Log Fix: " + prefs.getString("last_fix", "None")
+                          + "\nTop CallLog DB: " + getTopCallLogInfo());
               }
           }
           EOF
@@ -730,7 +666,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CallRedirect-v6
+          name: CallRedirect-v7
           path: build_proj/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish APK to Releases
@@ -738,4 +674,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "redirect-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "CallRedirect v6 (#${{ github.run_number }})" --notes "Background ForegroundService lock + static PHONE_STATE receiver for JioPhone Next"
+          gh release create "redirect-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "CallRedirect v7 (#${{ github.run_number }})" --notes "goAsync CallLog fixer + CallLog DB inspector"
