@@ -1,4 +1,4 @@
-name: Build CallRedirect v9 APK
+name: Build VirtualLine v1 APK
 
 on:
   push:
@@ -14,11 +14,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Generate CallRedirect v9 Project
+      - name: Generate VirtualLine Project
         run: |
           rm -rf build_proj
-          mkdir -p build_proj/app/src/main/java/com/custom/callredirect
-          mkdir -p build_proj/app/src/main/res/xml
+          mkdir -p build_proj/app/src/main/java/com/custom/virtualline
 
           cat << 'EOF' > build_proj/settings.gradle
           pluginManagement {
@@ -35,7 +34,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "CallRedirectV9"
+          rootProject.name = "VirtualLine"
           include ':app'
           EOF
 
@@ -56,15 +55,15 @@ jobs:
           }
 
           android {
-              namespace 'com.custom.callredirect'
+              namespace 'com.custom.virtualline'
               compileSdk 34
 
               defaultConfig {
-                  applicationId "com.custom.callredirect"
+                  applicationId "com.custom.virtualline"
                   minSdk 29
                   targetSdk 33
-                  versionCode 9
-                  versionName "9.0"
+                  versionCode 1
+                  versionName "1.0"
               }
 
               buildTypes {
@@ -83,34 +82,18 @@ jobs:
           }
           EOF
 
-          cat << 'EOF' > build_proj/app/src/main/res/xml/accessibility_config.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged"
-              android:accessibilityFeedbackType="feedbackGeneric"
-              android:notificationTimeout="30"
-              android:canRetrieveWindowContent="false" />
-          EOF
-
           cat << 'EOF' > build_proj/app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-              <uses-permission android:name="android.permission.READ_CALL_LOG" />
-              <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
               <uses-permission android:name="android.permission.READ_PHONE_STATE" />
-
-              <queries>
-                  <intent>
-                      <action android:name="android.intent.action.MAIN" />
-                      <category android:name="android.intent.category.LAUNCHER" />
-                  </intent>
-              </queries>
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
 
               <application
                   android:allowBackup="true"
                   android:icon="@android:drawable/sym_action_call"
-                  android:label="Call Redirect"
+                  android:label="Virtual Line"
                   android:theme="@android:style/Theme.DeviceDefault.Light">
 
                   <activity
@@ -122,568 +105,141 @@ jobs:
                       </intent-filter>
                   </activity>
 
-                  <activity
-                      android:name=".SyncHoldActivity"
-                      android:exported="false"
-                      android:taskAffinity=""
-                      android:excludeFromRecents="true"
-                      android:launchMode="singleInstance"
-                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
-
                   <service
-                      android:name=".MyCallRedirectionService"
+                      android:name=".VirtualConnectionService"
+                      android:label="Virtual Line"
                       android:exported="true"
-                      android:permission="android.permission.BIND_CALL_REDIRECTION_SERVICE">
+                      android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
                       <intent-filter>
-                          <action android:name="android.telecom.CallRedirectionService" />
+                          <action android:name="android.telecom.ConnectionService" />
                       </intent-filter>
                   </service>
-
-                  <service
-                      android:name=".CallSyncAccessibilityService"
-                      android:exported="true"
-                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-                      <intent-filter>
-                          <action android:name="android.accessibilityservice.AccessibilityService" />
-                      </intent-filter>
-                      <meta-data
-                          android:name="android.accessibilityservice"
-                          android:resource="@xml/accessibility_config" />
-                  </service>
-
-                  <receiver
-                      android:name=".PhoneStateReceiver"
-                      android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.PHONE_STATE" />
-                      </intent-filter>
-                  </receiver>
 
               </application>
           </manifest>
           EOF
 
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/RedirectState.java
-          package com.custom.callredirect;
-
-          import android.content.Context;
-          import android.content.SharedPreferences;
-
-          public class RedirectState {
-              public String origNumber;
-              public String targetNumber;
-              public String callerPkg;
-              public long startMs;
-              public long offhookMs;
-              public String accComp;
-              public String accId;
-
-              public static void saveLastForegroundApp(Context ctx, String pkg) {
-                  if (pkg == null || pkg.isEmpty()) return;
-                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                  prefs.edit().putString("last_fg_pkg", pkg).commit();
-              }
-
-              public static String getLastForegroundApp(Context ctx) {
-                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                  return prefs.getString("last_fg_pkg", "");
-              }
-
-              public static void savePending(Context ctx, String orig, String target, long startMs, String comp, String accId) {
-                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                  String caller = prefs.getString("last_fg_pkg", "");
-                  prefs.edit()
-                          .putString("p_orig", orig)
-                          .putString("p_target", target)
-                          .putString("p_caller_pkg", caller)
-                          .putLong("p_start", startMs)
-                          .putLong("p_offhook", 0L)
-                          .putBoolean("p_hold_pending", false)
-                          .putBoolean("p_hold_launched", false)
-                          .putString("p_comp", comp)
-                          .putString("p_acc", accId)
-                          .commit();
-              }
-
-              public static void markOffhookIfNeeded(Context ctx) {
-                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                  long start = prefs.getLong("p_start", 0L);
-                  long offhook = prefs.getLong("p_offhook", 0L);
-                  if (start > 0L && offhook == 0L) {
-                      prefs.edit()
-                              .putLong("p_offhook", System.currentTimeMillis())
-                              .putBoolean("p_hold_pending", true)
-                              .commit();
-                  }
-              }
-
-              public static boolean shouldLaunchHold(Context ctx) {
-                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                  long start = prefs.getLong("p_start", 0L);
-                  boolean pending = prefs.getBoolean("p_hold_pending", false);
-                  boolean launched = prefs.getBoolean("p_hold_launched", false);
-                  if (!pending || launched || start <= 0L) {
-                      return false;
-                  }
-                  if ((System.currentTimeMillis() - start) > 600000L) {
-                      clear(ctx);
-                      return false;
-                  }
-                  return true;
-              }
-
-              public static void markHoldLaunched(Context ctx) {
-                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                  prefs.edit()
-                          .putBoolean("p_hold_launched", true)
-                          .putBoolean("p_hold_pending", false)
-                          .commit();
-              }
-
-              public static RedirectState loadActive(Context ctx) {
-                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                  long start = prefs.getLong("p_start", 0L);
-                  String orig = prefs.getString("p_orig", null);
-                  if (orig == null || orig.isEmpty() || start <= 0L) {
-                      return null;
-                  }
-                  if ((System.currentTimeMillis() - start) > 600000L) {
-                      clear(ctx);
-                      return null;
-                  }
-                  RedirectState st = new RedirectState();
-                  st.origNumber = orig;
-                  st.targetNumber = prefs.getString("p_target", "198");
-                  st.callerPkg = prefs.getString("p_caller_pkg", "");
-                  st.startMs = start;
-                  st.offhookMs = prefs.getLong("p_offhook", 0L);
-                  st.accComp = prefs.getString("p_comp", null);
-                  st.accId = prefs.getString("p_acc", null);
-                  return st;
-              }
-
-              public static void clear(Context ctx) {
-                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                  prefs.edit()
-                          .remove("p_orig")
-                          .remove("p_target")
-                          .remove("p_caller_pkg")
-                          .remove("p_start")
-                          .remove("p_offhook")
-                          .putBoolean("p_hold_pending", false)
-                          .putBoolean("p_hold_launched", false)
-                          .commit();
-              }
-          }
-          EOF
-
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/CallLogFixer.java
-          package com.custom.callredirect;
-
-          import android.Manifest;
-          import android.content.ContentValues;
-          import android.content.Context;
-          import android.content.SharedPreferences;
-          import android.content.pm.PackageManager;
-          import android.database.Cursor;
-          import android.provider.CallLog;
-
-          public class CallLogFixer {
-
-              private static String last10(String num) {
-                  if (num == null) return "";
-                  String d = num.replaceAll("[^0-9]", "");
-                  if (d.length() > 10) return d.substring(d.length() - 10);
-                  return d;
-              }
-
-              public static void syncCustomerCallLog(Context ctx, RedirectState st, long fallbackDurationSec, boolean finalCleanup) {
-                  if (st == null || st.origNumber == null || st.origNumber.trim().isEmpty()) return;
-                  if (ctx.checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
-                      return;
-                  }
-
-                  boolean canRead = ctx.checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
-                  long actualDuration = fallbackDurationSec;
-                  long targetRowId = -1;
-                  long origRowId = -1;
-
-                  String targetDigits = (st.targetNumber != null) ? st.targetNumber.replaceAll("[^0-9]", "") : "";
-                  String origClean = last10(st.origNumber);
-
-                  if (canRead) {
-                      try {
-                          Cursor c = ctx.getContentResolver().query(
-                                  CallLog.Calls.CONTENT_URI,
-                                  new String[]{CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.DURATION},
-                                  CallLog.Calls.DATE + " >= ?",
-                                  new String[]{String.valueOf(st.startMs - 15000L)},
-                                  CallLog.Calls.DATE + " DESC"
-                          );
-                          if (c != null) {
-                              while (c.moveToNext()) {
-                                  long id = c.getLong(0);
-                                  String num = c.getString(1);
-                                  long dur = c.getLong(2);
-                                  String digits = (num != null) ? num.replaceAll("[^0-9]", "") : "";
-
-                                  if (!targetDigits.isEmpty() && (digits.equals(targetDigits)
-                                          || (targetDigits.length() >= 10 && last10(num).equals(last10(targetDigits))))) {
-                                      if (targetRowId == -1) {
-                                          targetRowId = id;
-                                          if (dur > 0) {
-                                              actualDuration = dur;
-                                          }
-                                      }
-                                  } else if (!origClean.isEmpty() && last10(num).equals(origClean)) {
-                                      if (origRowId == -1) {
-                                          origRowId = id;
-                                          if (dur > 0) {
-                                              actualDuration = dur;
-                                          }
-                                      }
-                                  }
-                              }
-                              c.close();
-                          }
-                      } catch (Exception ignored) {
-                      }
-                  }
-
-                  try {
-                      if (origRowId != -1) {
-                          ContentValues cv = new ContentValues();
-                          cv.put(CallLog.Calls.NUMBER, st.origNumber);
-                          cv.put(CallLog.Calls.DURATION, actualDuration);
-                          cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
-                          cv.put(CallLog.Calls.NEW, 1);
-                          ctx.getContentResolver().update(
-                                  CallLog.Calls.CONTENT_URI,
-                                  cv,
-                                  CallLog.Calls._ID + " = ?",
-                                  new String[]{String.valueOf(origRowId)}
-                          );
-                          try {
-                              ContentValues clearExtra = new ContentValues();
-                              clearExtra.putNull("via_number");
-                              clearExtra.put(CallLog.Calls.CACHED_NORMALIZED_NUMBER, st.origNumber);
-                              ctx.getContentResolver().update(
-                                      CallLog.Calls.CONTENT_URI,
-                                      clearExtra,
-                                      CallLog.Calls._ID + " = ?",
-                                      new String[]{String.valueOf(origRowId)}
-                              );
-                          } catch (Exception ignored) {
-                          }
-                      } else if (finalCleanup) {
-                          ContentValues cv = new ContentValues();
-                          cv.put(CallLog.Calls.NUMBER, st.origNumber);
-                          cv.put(CallLog.Calls.DATE, st.startMs);
-                          cv.put(CallLog.Calls.DURATION, actualDuration);
-                          cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
-                          cv.put(CallLog.Calls.NEW, 1);
-                          if (st.accComp != null && st.accId != null) {
-                              cv.put(CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME, st.accComp);
-                              cv.put(CallLog.Calls.PHONE_ACCOUNT_ID, st.accId);
-                          }
-                          try {
-                              ctx.getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
-                          } catch (Exception e) {
-                              cv.remove(CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME);
-                              cv.remove(CallLog.Calls.PHONE_ACCOUNT_ID);
-                              ctx.getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
-                          }
-                      }
-
-                      if (finalCleanup && targetRowId != -1) {
-                          ctx.getContentResolver().delete(
-                                  CallLog.Calls.CONTENT_URI,
-                                  CallLog.Calls._ID + " = ?",
-                                  new String[]{String.valueOf(targetRowId)}
-                          );
-                      }
-
-                      SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
-                      prefs.edit().putString("last_fix", st.origNumber + " (" + actualDuration + "s, row=" + origRowId + ")").commit();
-                  } catch (Exception ignored) {
-                  }
-              }
-          }
-          EOF
-
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/SyncHoldActivity.java
-          package com.custom.callredirect;
-
-          import android.app.Activity;
-          import android.content.Intent;
-          import android.graphics.Color;
-          import android.os.Bundle;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.view.Gravity;
-          import android.widget.LinearLayout;
-          import android.widget.ProgressBar;
-          import android.widget.TextView;
-
-          public class SyncHoldActivity extends Activity {
-
-              private final Handler handler = new Handler(Looper.getMainLooper());
-
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setGravity(Gravity.CENTER);
-                  root.setBackgroundColor(Color.parseColor("#121820"));
-                  int pad = (int) (24 * getResources().getDisplayMetrics().density);
-                  root.setPadding(pad, pad, pad, pad);
-
-                  ProgressBar pb = new ProgressBar(this);
-                  root.addView(pb);
-
-                  TextView tv = new TextView(this);
-                  tv.setText("Syncing Call Log...");
-                  tv.setTextColor(Color.WHITE);
-                  tv.setTextSize(17);
-                  tv.setGravity(Gravity.CENTER);
-                  tv.setPadding(0, pad / 2, 0, 0);
-                  root.addView(tv);
-
-                  setContentView(root);
-
-                  handler.postDelayed(new Runnable() {
-                      @Override
-                      public void run() {
-                          String callerPkg = RedirectState.getLastForegroundApp(SyncHoldActivity.this);
-                          RedirectState st = RedirectState.loadActive(SyncHoldActivity.this);
-                          if (st != null) {
-                              if (st.callerPkg != null && !st.callerPkg.isEmpty()) {
-                                  callerPkg = st.callerPkg;
-                              }
-                              long base = (st.offhookMs > 0L) ? st.offhookMs : st.startMs;
-                              long dur = Math.max(1L, (System.currentTimeMillis() - base) / 1000L);
-                              CallLogFixer.syncCustomerCallLog(SyncHoldActivity.this, st, dur, true);
-                              RedirectState.clear(SyncHoldActivity.this);
-                          }
-
-                          if (callerPkg != null && !callerPkg.isEmpty()) {
-                              try {
-                                  Intent launch = getPackageManager().getLaunchIntentForPackage(callerPkg);
-                                  if (launch != null) {
-                                      launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                                      startActivity(launch);
-                                  }
-                              } catch (Exception ignored) {
-                              }
-                          }
-                          finish();
-                      }
-                  }, 1400);
-              }
-
-              @Override
-              protected void onDestroy() {
-                  handler.removeCallbacksAndMessages(null);
-                  super.onDestroy();
-              }
-          }
-          EOF
-
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/CallSyncAccessibilityService.java
-          package com.custom.callredirect;
-
-          import android.accessibilityservice.AccessibilityService;
-          import android.content.Intent;
-          import android.view.accessibility.AccessibilityEvent;
-
-          public class CallSyncAccessibilityService extends AccessibilityService {
-
-              @Override
-              public void onAccessibilityEvent(AccessibilityEvent event) {
-                  if (event == null || event.getPackageName() == null) return;
-                  String rawPkg = event.getPackageName().toString();
-                  String pkg = rawPkg.toLowerCase();
-
-                  if (pkg.contains("dialer") || pkg.contains("telecom") || pkg.contains("incallui")
-                          || pkg.contains("systemui") || pkg.contains("launcher")
-                          || pkg.contains("quickstep") || pkg.contains("settings")
-                          || pkg.equals(getPackageName().toLowerCase())) {
-                      return;
-                  }
-
-                  // Remember the active app (e.g. Jio FSM) before call starts
-                  RedirectState.saveLastForegroundApp(this, rawPkg);
-
-                  if (RedirectState.shouldLaunchHold(this)) {
-                      RedirectState.markHoldLaunched(this);
-                      try {
-                          Intent hold = new Intent(this, SyncHoldActivity.class);
-                          hold.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
-                          startActivity(hold);
-                      } catch (Exception ignored) {
-                      }
-                  }
-              }
-
-              @Override
-              public void onInterrupt() {
-              }
-          }
-          EOF
-
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/PhoneStateReceiver.java
-          package com.custom.callredirect;
-
-          import android.content.BroadcastReceiver;
-          import android.content.Context;
-          import android.content.Intent;
-          import android.telephony.TelephonyManager;
-          import java.util.concurrent.Executors;
-
-          public class PhoneStateReceiver extends BroadcastReceiver {
-
-              @Override
-              public void onReceive(Context context, Intent intent) {
-                  if (intent == null || !TelephonyManager.ACTION_PHONE_STATE_CHANGED.equals(intent.getAction())) {
-                      return;
-                  }
-                  String state = intent.getStringExtra(TelephonyManager.EXTRA_STATE);
-                  if (TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state)) {
-                      RedirectState.markOffhookIfNeeded(context);
-                  } else if (TelephonyManager.EXTRA_STATE_IDLE.equals(state)) {
-                      final RedirectState st = RedirectState.loadActive(context);
-                      if (st != null) {
-                          final Context appCtx = context.getApplicationContext();
-                          final PendingResult pendingResult = goAsync();
-                          long base = (st.offhookMs > 0L) ? st.offhookMs : st.startMs;
-                          final long dur = Math.max(1L, (System.currentTimeMillis() - base) / 1000L);
-
-                          if (RedirectState.shouldLaunchHold(appCtx)) {
-                              RedirectState.markHoldLaunched(appCtx);
-                              try {
-                                  Intent hold = new Intent(appCtx, SyncHoldActivity.class);
-                                  hold.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
-                                  appCtx.startActivity(hold);
-                              } catch (Exception ignored) {
-                              }
-                          }
-
-                          Executors.newSingleThreadExecutor().execute(new Runnable() {
-                              @Override
-                              public void run() {
-                                  try {
-                                      CallLogFixer.syncCustomerCallLog(appCtx, st, dur, false);
-                                      Thread.sleep(450);
-                                      CallLogFixer.syncCustomerCallLog(appCtx, st, dur, true);
-                                      Thread.sleep(700);
-                                      CallLogFixer.syncCustomerCallLog(appCtx, st, dur, true);
-                                  } catch (Exception ignored) {
-                                  } finally {
-                                      pendingResult.finish();
-                                  }
-                              }
-                          });
-                      }
-                  }
-              }
-          }
-          EOF
-
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/MyCallRedirectionService.java
-          package com.custom.callredirect;
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/virtualline/VirtualConnectionService.java
+          package com.custom.virtualline;
 
           import android.content.SharedPreferences;
           import android.net.Uri;
-          import android.telecom.CallRedirectionService;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.telecom.Connection;
+          import android.telecom.ConnectionRequest;
+          import android.telecom.ConnectionService;
+          import android.telecom.DisconnectCause;
           import android.telecom.PhoneAccountHandle;
+          import android.telecom.TelecomManager;
           import java.text.SimpleDateFormat;
           import java.util.Date;
           import java.util.Locale;
 
-          public class MyCallRedirectionService extends CallRedirectionService {
+          public class VirtualConnectionService extends ConnectionService {
 
               @Override
-              public void onPlaceCall(Uri handle, PhoneAccountHandle initialPhoneAccount, boolean allowInteractiveResponse) {
-                  SharedPreferences prefs = getSharedPreferences("redirect_prefs", MODE_PRIVATE);
-                  boolean enabled = prefs.getBoolean("enabled", false);
-                  String target = prefs.getString("target_number", "198").replaceAll("\\s+", "");
+              public Connection onCreateOutgoingConnection(
+                      PhoneAccountHandle connectionManagerPhoneAccount,
+                      ConnectionRequest request) {
 
-                  if (!enabled || target.isEmpty()) {
-                      placeCallUnmodified();
-                      return;
-                  }
+                  Uri address = (request != null) ? request.getAddress() : null;
+                  String num = (address != null && address.getSchemeSpecificPart() != null)
+                          ? address.getSchemeSpecificPart() : "Unknown";
 
-                  String original = (handle != null && handle.getSchemeSpecificPart() != null)
-                          ? handle.getSchemeSpecificPart().replaceAll("\\s+", "")
-                          : "";
-
-                  if (original.equals(target)) {
-                      placeCallUnmodified();
-                      return;
-                  }
-
-                  String comp = null;
-                  String accId = null;
-                  if (initialPhoneAccount != null) {
-                      if (initialPhoneAccount.getComponentName() != null) {
-                          comp = initialPhoneAccount.getComponentName().flattenToString();
-                      }
-                      accId = initialPhoneAccount.getId();
-                  }
-
-                  RedirectState.savePending(this, original, target, System.currentTimeMillis(), comp, accId);
-
+                  SharedPreferences prefs = getSharedPreferences("vline_prefs", MODE_PRIVATE);
                   String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
-                  prefs.edit().putString("last_log", timeStr + " | " + original + " -> " + target).commit();
+                  prefs.edit().putString("last_call", timeStr + " | " + num).apply();
 
-                  Uri targetUri = Uri.fromParts("tel", target, null);
-                  redirectCall(targetUri, initialPhoneAccount, false);
+                  final VirtualConnection conn = new VirtualConnection();
+                  if (address != null) {
+                      conn.setAddress(address, TelecomManager.PRESENTATION_ALLOWED);
+                  }
+                  conn.setCallerDisplayName(num, TelecomManager.PRESENTATION_ALLOWED);
+                  conn.setConnectionCapabilities(
+                          Connection.CAPABILITY_MUTE
+                                  | Connection.CAPABILITY_HOLD
+                                  | Connection.CAPABILITY_SUPPORT_HOLD
+                  );
+                  conn.setAudioModeIsVoip(false);
+                  conn.setDialing();
+
+                  // Connect automatically after 1.5s so official Telecom timer starts
+                  new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (conn.getState() != Connection.STATE_DISCONNECTED) {
+                              conn.setActive();
+                          }
+                      }
+                  }, 1500);
+
+                  return conn;
+              }
+
+              private static class VirtualConnection extends Connection {
+                  @Override
+                  public void onDisconnect() {
+                      setDisconnected(new DisconnectCause(DisconnectCause.LOCAL));
+                      destroy();
+                  }
+
+                  @Override
+                  public void onAbort() {
+                      setDisconnected(new DisconnectCause(DisconnectCause.CANCELED));
+                      destroy();
+                  }
+
+                  @Override
+                  public void onHold() {
+                      setOnHold();
+                  }
+
+                  @Override
+                  public void onUnhold() {
+                      setActive();
+                  }
               }
           }
           EOF
 
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/MainActivity.java
-          package com.custom.callredirect;
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/virtualline/MainActivity.java
+          package com.custom.virtualline;
 
           import android.Manifest;
           import android.app.Activity;
-          import android.app.role.RoleManager;
           import android.content.ComponentName;
+          import android.content.Context;
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
-          import android.database.Cursor;
           import android.os.Bundle;
-          import android.provider.CallLog;
           import android.provider.Settings;
-          import android.text.InputType;
-          import android.text.TextUtils;
+          import android.telecom.PhoneAccount;
+          import android.telecom.PhoneAccountHandle;
+          import android.telecom.TelecomManager;
           import android.view.View;
           import android.widget.Button;
-          import android.widget.CompoundButton;
-          import android.widget.EditText;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
-          import android.widget.Switch;
           import android.widget.TextView;
           import android.widget.Toast;
 
           public class MainActivity extends Activity {
 
-              private static final int REQ_ROLE = 1001;
-              private static final int REQ_PERMS = 1002;
-              private SharedPreferences prefs;
+              private static final int REQ_PERMS = 1001;
+              private static final String ACCOUNT_ID = "virtual_line_1";
               private TextView statusText;
-              private TextView lastLogText;
-              private EditText numberInput;
-              private Switch enableSwitch;
+              private TextView lastCallText;
+              private TelecomManager telecomManager;
+              private PhoneAccountHandle accountHandle;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  prefs = getSharedPreferences("redirect_prefs", MODE_PRIVATE);
+                  telecomManager = (TelecomManager) getSystemService(Context.TELECOM_SERVICE);
+                  ComponentName cn = new ComponentName(this, VirtualConnectionService.class);
+                  accountHandle = new PhoneAccountHandle(cn, ACCOUNT_ID);
 
                   ScrollView scrollView = new ScrollView(this);
                   LinearLayout layout = new LinearLayout(this);
@@ -692,8 +248,8 @@ jobs:
                   layout.setPadding(pad, pad, pad, pad);
 
                   TextView title = new TextView(this);
-                  title.setText("Call Redirect v9 (FSM Return)");
-                  title.setTextSize(21);
+                  title.setText("Virtual Line v1 (ConnectionService)");
+                  title.setTextSize(20);
                   title.setPadding(0, 0, 0, pad / 2);
                   layout.addView(title);
 
@@ -702,96 +258,98 @@ jobs:
                   statusText.setPadding(0, 0, 0, pad / 2);
                   layout.addView(statusText);
 
-                  Button roleBtn = new Button(this);
-                  roleBtn.setText("1. Set as Default Call Redirecting App");
-                  roleBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          requestRedirectRole();
-                      }
-                  });
-                  layout.addView(roleBtn);
-
                   Button permBtn = new Button(this);
-                  permBtn.setText("2. Allow Call Log & Phone Permissions");
+                  permBtn.setText("1. Allow Phone Permissions");
                   permBtn.setOnClickListener(new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
                           requestPermissions(new String[]{
-                                  Manifest.permission.READ_CALL_LOG,
-                                  Manifest.permission.WRITE_CALL_LOG,
-                                  Manifest.permission.READ_PHONE_STATE
+                                  Manifest.permission.READ_PHONE_STATE,
+                                  Manifest.permission.CALL_PHONE
                           }, REQ_PERMS);
                       }
                   });
                   layout.addView(permBtn);
 
-                  Button accBtn = new Button(this);
-                  accBtn.setText("3. Enable Sync Helper (Accessibility)");
-                  accBtn.setOnClickListener(new View.OnClickListener() {
+                  Button regBtn = new Button(this);
+                  regBtn.setText("2. Register Virtual Calling Account");
+                  regBtn.setOnClickListener(new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
-                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                          registerAccount();
                       }
                   });
-                  layout.addView(accBtn);
+                  layout.addView(regBtn);
 
-                  TextView label = new TextView(this);
-                  label.setText("\n4. Target Number (198):");
-                  label.setTextSize(15);
-                  layout.addView(label);
-
-                  numberInput = new EditText(this);
-                  numberInput.setHint("198");
-                  numberInput.setInputType(InputType.TYPE_CLASS_PHONE);
-                  numberInput.setText(prefs.getString("target_number", "198"));
-                  layout.addView(numberInput);
-
-                  enableSwitch = new Switch(this);
-                  enableSwitch.setText("5. Redirect ON / OFF");
-                  enableSwitch.setTextSize(16);
-                  enableSwitch.setPadding(0, pad / 2, 0, pad / 2);
-                  enableSwitch.setChecked(prefs.getBoolean("enabled", false));
-                  enableSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                  Button settingsBtn = new Button(this);
+                  settingsBtn.setText("3. Open Calling Accounts Settings");
+                  settingsBtn.setOnClickListener(new View.OnClickListener() {
                       @Override
-                      public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                          String num = numberInput.getText().toString().replaceAll("\\s+", "");
-                          prefs.edit()
-                                  .putString("target_number", num)
-                                  .putBoolean("enabled", isChecked)
-                                  .apply();
+                      public void onClick(View v) {
+                          openCallingAccounts();
+                      }
+                  });
+                  layout.addView(settingsBtn);
+
+                  TextView hint = new TextView(this);
+                  hint.setText("\nSteps in Calling Accounts:\n- Open 'All calling accounts' -> Turn ON 'Virtual Line'\n- Set 'Make calls with' -> 'Virtual Line' (ya 'Ask first')");
+                  hint.setTextSize(13);
+                  hint.setPadding(0, pad / 2, 0, pad / 2);
+                  layout.addView(hint);
+
+                  Button unregBtn = new Button(this);
+                  unregBtn.setText("Disable / Remove Virtual Account");
+                  unregBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          try {
+                              if (telecomManager != null) {
+                                  telecomManager.unregisterPhoneAccount(accountHandle);
+                                  Toast.makeText(MainActivity.this, "Virtual Account Removed", Toast.LENGTH_SHORT).show();
+                              }
+                          } catch (Exception e) {
+                              Toast.makeText(MainActivity.this, "Err: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                          }
                           updateUI();
                       }
                   });
-                  layout.addView(enableSwitch);
+                  layout.addView(unregBtn);
 
-                  Button saveBtn = new Button(this);
-                  saveBtn.setText("Save Settings");
-                  saveBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          String num = numberInput.getText().toString().replaceAll("\\s+", "");
-                          boolean on = enableSwitch.isChecked();
-                          prefs.edit()
-                                  .putString("target_number", num)
-                                  .putBoolean("enabled", on)
-                                  .apply();
-                          Toast.makeText(MainActivity.this,
-                                  on ? "Saved! Redirect ON -> " + num : "Saved! Redirect OFF",
-                                  Toast.LENGTH_SHORT).show();
-                          updateUI();
-                      }
-                  });
-                  layout.addView(saveBtn);
-
-                  lastLogText = new TextView(this);
-                  lastLogText.setTextSize(13);
-                  lastLogText.setPadding(0, pad, 0, 0);
-                  layout.addView(lastLogText);
+                  lastCallText = new TextView(this);
+                  lastCallText.setTextSize(14);
+                  lastCallText.setPadding(0, pad, 0, 0);
+                  layout.addView(lastCallText);
 
                   scrollView.addView(layout);
                   setContentView(scrollView);
+                  registerAccount();
+              }
+
+              private void registerAccount() {
+                  if (telecomManager == null) return;
+                  try {
+                      PhoneAccount account = PhoneAccount.builder(accountHandle, "Virtual Line")
+                              .setCapabilities(PhoneAccount.CAPABILITY_CALL_PROVIDER)
+                              .addSupportedUriScheme(PhoneAccount.SCHEME_TEL)
+                              .setShortDescription("Virtual Calling Line")
+                              .build();
+                      telecomManager.registerPhoneAccount(account);
+                      Toast.makeText(this, "Registered! Now enable it in Calling Accounts.", Toast.LENGTH_SHORT).show();
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Register Error: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                  }
                   updateUI();
+              }
+
+              private void openCallingAccounts() {
+                  try {
+                      startActivity(new Intent(TelecomManager.ACTION_CHANGE_PHONE_ACCOUNTS));
+                  } catch (Exception e) {
+                      try {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+                      } catch (Exception ignored) {
+                      }
+                  }
               }
 
               @Override
@@ -806,89 +364,35 @@ jobs:
                   updateUI();
               }
 
-              private boolean isAccessibilityEnabled() {
-                  ComponentName expected = new ComponentName(this, CallSyncAccessibilityService.class);
-                  String enabledServices = Settings.Secure.getString(
-                          getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-                  if (enabledServices == null) return false;
-                  TextUtils.SimpleStringSplitter splitter = new TextUtils.SimpleStringSplitter(':');
-                  splitter.setString(enabledServices);
-                  while (splitter.hasNext()) {
-                      String compStr = splitter.next();
-                      ComponentName enabled = ComponentName.unflattenFromString(compStr);
-                      if (enabled != null && enabled.equals(expected)) {
-                          return true;
-                      }
-                  }
-                  return false;
-              }
-
-              private void requestRedirectRole() {
-                  RoleManager rm = getSystemService(RoleManager.class);
-                  if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_CALL_REDIRECTION)) {
-                      if (!rm.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION)) {
-                          Intent intent = rm.createRequestRoleIntent(RoleManager.ROLE_CALL_REDIRECTION);
-                          startActivityForResult(intent, REQ_ROLE);
-                      } else {
-                          Toast.makeText(this, "Already ACTIVE!", Toast.LENGTH_SHORT).show();
-                      }
-                  } else {
-                      startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
-                  }
-              }
-
-              @Override
-              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-                  super.onActivityResult(requestCode, resultCode, data);
-                  updateUI();
-              }
-
-              private String getTopCallLogInfo() {
-                  if (checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
-                      return "No permission";
-                  }
-                  try {
-                      Cursor c = getContentResolver().query(
-                              CallLog.Calls.CONTENT_URI,
-                              null,
-                              null,
-                              null,
-                              CallLog.Calls.DATE + " DESC"
-                      );
-                      if (c != null && c.moveToFirst()) {
-                          int idxNum = c.getColumnIndex(CallLog.Calls.NUMBER);
-                          int idxDur = c.getColumnIndex(CallLog.Calls.DURATION);
-                          int idxType = c.getColumnIndex(CallLog.Calls.TYPE);
-                          String num = idxNum >= 0 ? c.getString(idxNum) : "?";
-                          String dur = idxDur >= 0 ? c.getString(idxDur) : "?";
-                          String type = idxType >= 0 ? c.getString(idxType) : "?";
-                          c.close();
-                          return "Num=" + num + " | Dur=" + dur + "s | Type=" + type;
-                      }
-                      if (c != null) c.close();
-                  } catch (Exception e) {
-                      return "Err: " + e.getMessage();
-                  }
-                  return "Empty";
-              }
-
               private void updateUI() {
-                  RoleManager rm = getSystemService(RoleManager.class);
-                  boolean held = rm != null && rm.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION);
-                  boolean hasLog = checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
-                  boolean hasPhone = checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED;
-                  boolean accOn = isAccessibilityEnabled();
-                  boolean on = prefs.getBoolean("enabled", false);
-                  String num = prefs.getString("target_number", "");
-                  String fgApp = prefs.getString("last_fg_pkg", "None");
-                  statusText.setText("Default Redirect App: " + (held ? "ACTIVE" : "NOT SET")
-                          + "\nPermissions (Log & Phone): " + ((hasLog && hasPhone) ? "ALLOWED" : "NOT ALLOWED")
-                          + "\nSync Helper (Accessibility): " + (accOn ? "ACTIVE" : "NOT SET")
-                          + "\nRedirect Mode: " + (on ? "ON (" + num + ")" : "OFF"));
-                  lastLogText.setText("Detected FSM App: " + fgApp
-                          + "\nLast Redirect: " + prefs.getString("last_log", "None")
-                          + "\nLast Log Fix: " + prefs.getString("last_fix", "None")
-                          + "\nTop CallLog DB: " + getTopCallLogInfo());
+                  boolean hasPerm = checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED;
+                  boolean registered = false;
+                  boolean enabled = false;
+                  boolean isDefault = false;
+
+                  if (telecomManager != null) {
+                      try {
+                          PhoneAccount pa = telecomManager.getPhoneAccount(accountHandle);
+                          if (pa != null) {
+                              registered = true;
+                              enabled = pa.isEnabled();
+                          }
+                          if (hasPerm) {
+                              PhoneAccountHandle def = telecomManager.getDefaultOutgoingPhoneAccount(PhoneAccount.SCHEME_TEL);
+                              isDefault = (def != null && accountHandle.equals(def));
+                          }
+                      } catch (Exception ignored) {
+                      }
+                  }
+
+                  SharedPreferences prefs = getSharedPreferences("vline_prefs", MODE_PRIVATE);
+                  statusText.setText(
+                          "Phone Permission: " + (hasPerm ? "ALLOWED" : "NOT ALLOWED") +
+                          "\nAccount Registered: " + (registered ? "YES" : "NO") +
+                          "\nEnabled in Calling Accounts: " + (enabled ? "ACTIVE" : "OFF") +
+                          "\nDefault Outgoing Line: " + (isDefault ? "VIRTUAL LINE" : "SIM / ASK")
+                  );
+                  lastCallText.setText("Last Virtual Call: " + prefs.getString("last_call", "None"));
               }
           }
           EOF
@@ -912,7 +416,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CallRedirect-v9
+          name: VirtualLine-v1
           path: build_proj/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish APK to Releases
@@ -920,4 +424,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "redirect-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "CallRedirect v9 (#${{ github.run_number }})" --notes "Auto-returns foreground focus directly to Jio FSM after 1.4s CallLog sync"
+          gh release create "virtualline-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "VirtualLine v1 (#${{ github.run_number }})" --notes "System-managed ConnectionService virtual calling account"
