@@ -1,4 +1,4 @@
-name: Build Samsung CallRedirect APK
+name: Build CallRedirect v5 APK
 
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Generate CallRedirect Project
+      - name: Generate CallRedirect v5 Project
         run: |
           rm -rf build_proj
           mkdir -p build_proj/app/src/main/java/com/custom/callredirect
@@ -34,7 +34,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "CallRedirectSamsung"
+          rootProject.name = "CallRedirectV5"
           include ':app'
           EOF
 
@@ -62,8 +62,8 @@ jobs:
                   applicationId "com.custom.callredirect"
                   minSdk 29
                   targetSdk 34
-                  versionCode 4
-                  versionName "4.0"
+                  versionCode 5
+                  versionName "5.0"
               }
 
               buildTypes {
@@ -85,6 +85,10 @@ jobs:
           cat << 'EOF' > build_proj/app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.READ_CALL_LOG" />
+              <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
 
               <application
                   android:allowBackup="true"
@@ -114,6 +118,285 @@ jobs:
           </manifest>
           EOF
 
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/RedirectState.java
+          package com.custom.callredirect;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          public class RedirectState {
+              public static String pendingOriginalNumber = null;
+              public static String pendingTargetNumber = null;
+              public static long pendingDialStartMs = 0;
+              public static long pendingOffhookMs = 0;
+              public static String pendingAccountComponent = null;
+              public static String pendingAccountId = null;
+
+              public static void savePending(Context ctx, String orig, String target, long startMs, String comp, String accId) {
+                  pendingOriginalNumber = orig;
+                  pendingTargetNumber = target;
+                  pendingDialStartMs = startMs;
+                  pendingOffhookMs = 0;
+                  pendingAccountComponent = comp;
+                  pendingAccountId = accId;
+
+                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
+                  prefs.edit()
+                          .putString("p_orig", orig)
+                          .putString("p_target", target)
+                          .putLong("p_start", startMs)
+                          .putString("p_comp", comp)
+                          .putString("p_acc", accId)
+                          .apply();
+              }
+
+              public static void loadIfNeeded(Context ctx) {
+                  if (pendingOriginalNumber != null) return;
+                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
+                  long start = prefs.getLong("p_start", 0);
+                  if (start > 0 && (System.currentTimeMillis() - start) < 600000) {
+                      pendingOriginalNumber = prefs.getString("p_orig", null);
+                      pendingTargetNumber = prefs.getString("p_target", null);
+                      pendingDialStartMs = start;
+                      pendingAccountComponent = prefs.getString("p_comp", null);
+                      pendingAccountId = prefs.getString("p_acc", null);
+                  }
+              }
+
+              public static void clear(Context ctx) {
+                  pendingOriginalNumber = null;
+                  pendingTargetNumber = null;
+                  pendingDialStartMs = 0;
+                  pendingOffhookMs = 0;
+                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
+                  prefs.edit()
+                          .remove("p_orig")
+                          .remove("p_target")
+                          .remove("p_start")
+                          .apply();
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/CallLogFixer.java
+          package com.custom.callredirect;
+
+          import android.Manifest;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.provider.CallLog;
+
+          public class CallLogFixer {
+
+              private static String last10(String num) {
+                  if (num == null) return "";
+                  String d = num.replaceAll("[^0-9]", "");
+                  if (d.length() > 10) return d.substring(d.length() - 10);
+                  return d;
+              }
+
+              public static void syncCustomerCallLog(
+                      Context ctx,
+                      String origNumber,
+                      String targetNumber,
+                      long startMs,
+                      long fallbackDurationSec,
+                      String accComp,
+                      String accId,
+                      boolean finalCleanup) {
+
+                  if (origNumber == null || origNumber.trim().isEmpty()) return;
+                  if (ctx.checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+                      return;
+                  }
+
+                  boolean canRead = ctx.checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
+                  long actualDuration = fallbackDurationSec;
+                  long targetRowId = -1;
+                  long origRowId = -1;
+
+                  String targetDigits = (targetNumber != null) ? targetNumber.replaceAll("[^0-9]", "") : "";
+                  String origClean = last10(origNumber);
+
+                  if (canRead) {
+                      try {
+                          Cursor c = ctx.getContentResolver().query(
+                                  CallLog.Calls.CONTENT_URI,
+                                  new String[]{CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.DURATION},
+                                  CallLog.Calls.DATE + " >= ?",
+                                  new String[]{String.valueOf(startMs - 15000)},
+                                  CallLog.Calls.DATE + " DESC"
+                          );
+                          if (c != null) {
+                              while (c.moveToNext()) {
+                                  long id = c.getLong(0);
+                                  String num = c.getString(1);
+                                  long dur = c.getLong(2);
+                                  String digits = (num != null) ? num.replaceAll("[^0-9]", "") : "";
+
+                                  if (!targetDigits.isEmpty() && (digits.equals(targetDigits)
+                                          || (targetDigits.length() >= 10 && last10(num).equals(last10(targetDigits))))) {
+                                      if (targetRowId == -1) {
+                                          targetRowId = id;
+                                          if (dur > 0) {
+                                              actualDuration = dur;
+                                          }
+                                      }
+                                  } else if (!origClean.isEmpty() && last10(num).equals(origClean)) {
+                                      if (origRowId == -1) {
+                                          origRowId = id;
+                                          if (dur > 0) {
+                                              actualDuration = dur;
+                                          }
+                                      }
+                                  }
+                              }
+                              c.close();
+                          }
+                      } catch (Exception ignored) {
+                      }
+                  }
+
+                  try {
+                      if (origRowId != -1) {
+                          ContentValues cv = new ContentValues();
+                          cv.put(CallLog.Calls.NUMBER, origNumber);
+                          cv.put(CallLog.Calls.DURATION, actualDuration);
+                          cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
+                          cv.put(CallLog.Calls.NEW, 1);
+                          ctx.getContentResolver().update(
+                                  CallLog.Calls.CONTENT_URI,
+                                  cv,
+                                  CallLog.Calls._ID + " = ?",
+                                  new String[]{String.valueOf(origRowId)}
+                          );
+                          try {
+                              ContentValues clearVia = new ContentValues();
+                              clearVia.putNull("via_number");
+                              ctx.getContentResolver().update(
+                                      CallLog.Calls.CONTENT_URI,
+                                      clearVia,
+                                      CallLog.Calls._ID + " = ?",
+                                      new String[]{String.valueOf(origRowId)}
+                              );
+                          } catch (Exception ignored) {
+                          }
+                      } else {
+                          ContentValues cv = new ContentValues();
+                          cv.put(CallLog.Calls.NUMBER, origNumber);
+                          cv.put(CallLog.Calls.DATE, startMs);
+                          cv.put(CallLog.Calls.DURATION, actualDuration);
+                          cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
+                          cv.put(CallLog.Calls.NEW, 1);
+                          if (accComp != null && accId != null) {
+                              cv.put(CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME, accComp);
+                              cv.put(CallLog.Calls.PHONE_ACCOUNT_ID, accId);
+                          }
+                          try {
+                              ctx.getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
+                          } catch (Exception e) {
+                              cv.remove(CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME);
+                              cv.remove(CallLog.Calls.PHONE_ACCOUNT_ID);
+                              ctx.getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
+                          }
+                      }
+
+                      if (finalCleanup && targetRowId != -1) {
+                          ctx.getContentResolver().delete(
+                                  CallLog.Calls.CONTENT_URI,
+                                  CallLog.Calls._ID + " = ?",
+                                  new String[]{String.valueOf(targetRowId)}
+                          );
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/CallStateTracker.java
+          package com.custom.callredirect;
+
+          import android.Manifest;
+          import android.content.Context;
+          import android.content.pm.PackageManager;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.telephony.PhoneStateListener;
+          import android.telephony.TelephonyManager;
+
+          public class CallStateTracker {
+              private static boolean registered = false;
+
+              @SuppressWarnings("deprecation")
+              public static void ensureRegistered(Context ctx) {
+                  if (registered) return;
+                  final Context appCtx = ctx.getApplicationContext();
+                  if (appCtx.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                      return;
+                  }
+                  try {
+                      TelephonyManager tm = (TelephonyManager) appCtx.getSystemService(Context.TELEPHONY_SERVICE);
+                      if (tm != null) {
+                          PhoneStateListener listener = new PhoneStateListener() {
+                              private int lastState = TelephonyManager.CALL_STATE_IDLE;
+
+                              @Override
+                              public void onCallStateChanged(int state, String phoneNumber) {
+                                  if (state == TelephonyManager.CALL_STATE_OFFHOOK) {
+                                      RedirectState.loadIfNeeded(appCtx);
+                                      if (RedirectState.pendingOriginalNumber != null && RedirectState.pendingOffhookMs == 0) {
+                                          RedirectState.pendingOffhookMs = System.currentTimeMillis();
+                                      }
+                                  } else if (state == TelephonyManager.CALL_STATE_IDLE && lastState != TelephonyManager.CALL_STATE_IDLE) {
+                                      RedirectState.loadIfNeeded(appCtx);
+                                      final String orig = RedirectState.pendingOriginalNumber;
+                                      final String target = RedirectState.pendingTargetNumber;
+                                      final long startMs = RedirectState.pendingDialStartMs;
+                                      final long offhookMs = RedirectState.pendingOffhookMs;
+                                      final String comp = RedirectState.pendingAccountComponent;
+                                      final String accId = RedirectState.pendingAccountId;
+
+                                      if (orig != null && startMs > 0) {
+                                          long base = (offhookMs > 0) ? offhookMs : startMs;
+                                          final long durSec = Math.max(1, (System.currentTimeMillis() - base) / 1000);
+
+                                          CallLogFixer.syncCustomerCallLog(
+                                                  appCtx, orig, target, startMs, durSec, comp, accId, false);
+
+                                          Handler mainHandler = new Handler(Looper.getMainLooper());
+                                          mainHandler.postDelayed(new Runnable() {
+                                              @Override
+                                              public void run() {
+                                                  CallLogFixer.syncCustomerCallLog(
+                                                          appCtx, orig, target, startMs, durSec, comp, accId, true);
+                                              }
+                                          }, 300);
+
+                                          mainHandler.postDelayed(new Runnable() {
+                                              @Override
+                                              public void run() {
+                                                  CallLogFixer.syncCustomerCallLog(
+                                                          appCtx, orig, target, startMs, durSec, comp, accId, true);
+                                                  RedirectState.clear(appCtx);
+                                              }
+                                          }, 800);
+                                      }
+                                  }
+                                  lastState = state;
+                              }
+                          };
+                          tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE);
+                          registered = true;
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+          }
+          EOF
+
           cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/MyCallRedirectionService.java
           package com.custom.callredirect;
 
@@ -128,7 +411,15 @@ jobs:
           public class MyCallRedirectionService extends CallRedirectionService {
 
               @Override
+              public void onCreate() {
+                  super.onCreate();
+                  CallStateTracker.ensureRegistered(this);
+              }
+
+              @Override
               public void onPlaceCall(Uri handle, PhoneAccountHandle initialPhoneAccount, boolean allowInteractiveResponse) {
+                  CallStateTracker.ensureRegistered(this);
+
                   SharedPreferences prefs = getSharedPreferences("redirect_prefs", MODE_PRIVATE);
                   boolean enabled = prefs.getBoolean("enabled", false);
                   String target = prefs.getString("target_number", "198").replaceAll("\\s+", "");
@@ -147,6 +438,17 @@ jobs:
                       return;
                   }
 
+                  String comp = null;
+                  String accId = null;
+                  if (initialPhoneAccount != null) {
+                      if (initialPhoneAccount.getComponentName() != null) {
+                          comp = initialPhoneAccount.getComponentName().flattenToString();
+                      }
+                      accId = initialPhoneAccount.getId();
+                  }
+
+                  RedirectState.savePending(this, original, target, System.currentTimeMillis(), comp, accId);
+
                   String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
                   prefs.edit().putString("last_log", timeStr + " | " + original + " -> " + target).apply();
 
@@ -159,10 +461,12 @@ jobs:
           cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/MainActivity.java
           package com.custom.callredirect;
 
+          import android.Manifest;
           import android.app.Activity;
           import android.app.role.RoleManager;
           import android.content.Intent;
           import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
           import android.os.Bundle;
           import android.provider.Settings;
           import android.text.InputType;
@@ -179,6 +483,7 @@ jobs:
           public class MainActivity extends Activity {
 
               private static final int REQ_ROLE = 1001;
+              private static final int REQ_PERMS = 1002;
               private SharedPreferences prefs;
               private TextView statusText;
               private TextView lastLogText;
@@ -189,6 +494,7 @@ jobs:
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   prefs = getSharedPreferences("redirect_prefs", MODE_PRIVATE);
+                  CallStateTracker.ensureRegistered(this);
 
                   ScrollView scrollView = new ScrollView(this);
                   LinearLayout layout = new LinearLayout(this);
@@ -197,13 +503,13 @@ jobs:
                   layout.setPadding(pad, pad, pad, pad);
 
                   TextView title = new TextView(this);
-                  title.setText("Samsung Call Redirect v4");
-                  title.setTextSize(22);
+                  title.setText("Call Redirect v5 (Auto Log Fix)");
+                  title.setTextSize(21);
                   title.setPadding(0, 0, 0, pad / 2);
                   layout.addView(title);
 
                   statusText = new TextView(this);
-                  statusText.setTextSize(15);
+                  statusText.setTextSize(14);
                   statusText.setPadding(0, 0, 0, pad / 2);
                   layout.addView(statusText);
 
@@ -217,8 +523,22 @@ jobs:
                   });
                   layout.addView(roleBtn);
 
+                  Button permBtn = new Button(this);
+                  permBtn.setText("2. Allow Call Log & Phone Permissions");
+                  permBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          requestPermissions(new String[]{
+                                  Manifest.permission.READ_CALL_LOG,
+                                  Manifest.permission.WRITE_CALL_LOG,
+                                  Manifest.permission.READ_PHONE_STATE
+                          }, REQ_PERMS);
+                      }
+                  });
+                  layout.addView(permBtn);
+
                   TextView label = new TextView(this);
-                  label.setText("\n2. Target Number (198 ya 18008899999):");
+                  label.setText("\n3. Target Number (198):");
                   label.setTextSize(15);
                   layout.addView(label);
 
@@ -229,7 +549,7 @@ jobs:
                   layout.addView(numberInput);
 
                   enableSwitch = new Switch(this);
-                  enableSwitch.setText("3. Redirect ON / OFF");
+                  enableSwitch.setText("4. Redirect ON / OFF");
                   enableSwitch.setTextSize(16);
                   enableSwitch.setPadding(0, pad / 2, 0, pad / 2);
                   enableSwitch.setChecked(prefs.getBoolean("enabled", false));
@@ -257,6 +577,7 @@ jobs:
                                   .putString("target_number", num)
                                   .putBoolean("enabled", on)
                                   .apply();
+                          CallStateTracker.ensureRegistered(MainActivity.this);
                           Toast.makeText(MainActivity.this,
                                   on ? "Saved! Redirect ON -> " + num : "Saved! Redirect OFF",
                                   Toast.LENGTH_SHORT).show();
@@ -278,6 +599,14 @@ jobs:
               @Override
               protected void onResume() {
                   super.onResume();
+                  CallStateTracker.ensureRegistered(this);
+                  updateUI();
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  CallStateTracker.ensureRegistered(this);
                   updateUI();
               }
 
@@ -304,9 +633,12 @@ jobs:
               private void updateUI() {
                   RoleManager rm = getSystemService(RoleManager.class);
                   boolean held = rm != null && rm.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION);
+                  boolean hasLog = checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
+                  boolean hasPhone = checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED;
                   boolean on = prefs.getBoolean("enabled", false);
                   String num = prefs.getString("target_number", "");
                   statusText.setText("Default Redirect App: " + (held ? "ACTIVE" : "NOT SET")
+                          + "\nPermissions (Log & Phone): " + ((hasLog && hasPhone) ? "ALLOWED" : "NOT ALLOWED")
                           + "\nRedirect Mode: " + (on ? "ON (" + num + ")" : "OFF"));
                   lastLogText.setText("Last Redirect: " + prefs.getString("last_log", "None"));
               }
@@ -332,7 +664,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Samsung-CallRedirect-v4
+          name: CallRedirect-v5
           path: build_proj/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish APK to Releases
@@ -340,4 +672,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "redirect-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "Samsung CallRedirect v4 (#${{ github.run_number }})" --notes "Native CallRedirectionService for Samsung One UI"
+          gh release create "redirect-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "CallRedirect v5 (#${{ github.run_number }})" --notes "Auto-replaces 198 and via_number with customer number in Call Log"
