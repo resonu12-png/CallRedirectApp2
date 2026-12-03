@@ -1,4 +1,4 @@
-name: Build CallRedirect v7 APK
+name: Build CallRedirect v8 APK
 
 on:
   push:
@@ -14,10 +14,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Generate CallRedirect v7 Project
+      - name: Generate CallRedirect v8 Project
         run: |
           rm -rf build_proj
           mkdir -p build_proj/app/src/main/java/com/custom/callredirect
+          mkdir -p build_proj/app/src/main/res/xml
 
           cat << 'EOF' > build_proj/settings.gradle
           pluginManagement {
@@ -34,7 +35,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "CallRedirectV7"
+          rootProject.name = "CallRedirectV8"
           include ':app'
           EOF
 
@@ -62,8 +63,8 @@ jobs:
                   applicationId "com.custom.callredirect"
                   minSdk 29
                   targetSdk 33
-                  versionCode 7
-                  versionName "7.0"
+                  versionCode 8
+                  versionName "8.0"
               }
 
               buildTypes {
@@ -80,6 +81,15 @@ jobs:
 
           dependencies {
           }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/res/xml/accessibility_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:notificationTimeout="30"
+              android:canRetrieveWindowContent="false" />
           EOF
 
           cat << 'EOF' > build_proj/app/src/main/AndroidManifest.xml
@@ -105,6 +115,13 @@ jobs:
                       </intent-filter>
                   </activity>
 
+                  <activity
+                      android:name=".SyncHoldActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:launchMode="singleTop"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
                   <service
                       android:name=".MyCallRedirectionService"
                       android:exported="true"
@@ -112,6 +129,18 @@ jobs:
                       <intent-filter>
                           <action android:name="android.telecom.CallRedirectionService" />
                       </intent-filter>
+                  </service>
+
+                  <service
+                      android:name=".CallSyncAccessibilityService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
                   </service>
 
                   <receiver
@@ -147,6 +176,8 @@ jobs:
                           .putString("p_target", target)
                           .putLong("p_start", startMs)
                           .putLong("p_offhook", 0L)
+                          .putBoolean("p_hold_pending", false)
+                          .putBoolean("p_hold_launched", false)
                           .putString("p_comp", comp)
                           .putString("p_acc", accId)
                           .commit();
@@ -157,8 +188,34 @@ jobs:
                   long start = prefs.getLong("p_start", 0L);
                   long offhook = prefs.getLong("p_offhook", 0L);
                   if (start > 0L && offhook == 0L) {
-                      prefs.edit().putLong("p_offhook", System.currentTimeMillis()).commit();
+                      prefs.edit()
+                              .putLong("p_offhook", System.currentTimeMillis())
+                              .putBoolean("p_hold_pending", true)
+                              .commit();
                   }
+              }
+
+              public static boolean shouldLaunchHold(Context ctx) {
+                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
+                  long start = prefs.getLong("p_start", 0L);
+                  boolean pending = prefs.getBoolean("p_hold_pending", false);
+                  boolean launched = prefs.getBoolean("p_hold_launched", false);
+                  if (!pending || launched || start <= 0L) {
+                      return false;
+                  }
+                  if ((System.currentTimeMillis() - start) > 600000L) {
+                      clear(ctx);
+                      return false;
+                  }
+                  return true;
+              }
+
+              public static void markHoldLaunched(Context ctx) {
+                  SharedPreferences prefs = ctx.getSharedPreferences("redirect_prefs", Context.MODE_PRIVATE);
+                  prefs.edit()
+                          .putBoolean("p_hold_launched", true)
+                          .putBoolean("p_hold_pending", false)
+                          .commit();
               }
 
               public static RedirectState loadActive(Context ctx) {
@@ -189,6 +246,8 @@ jobs:
                           .remove("p_target")
                           .remove("p_start")
                           .remove("p_offhook")
+                          .putBoolean("p_hold_pending", false)
+                          .putBoolean("p_hold_launched", false)
                           .commit();
               }
           }
@@ -281,11 +340,12 @@ jobs:
                                   new String[]{String.valueOf(origRowId)}
                           );
                           try {
-                              ContentValues clearVia = new ContentValues();
-                              clearVia.putNull("via_number");
+                              ContentValues clearExtra = new ContentValues();
+                              clearExtra.putNull("via_number");
+                              clearExtra.put(CallLog.Calls.CACHED_NORMALIZED_NUMBER, st.origNumber);
                               ctx.getContentResolver().update(
                                       CallLog.Calls.CONTENT_URI,
-                                      clearVia,
+                                      clearExtra,
                                       CallLog.Calls._ID + " = ?",
                                       new String[]{String.valueOf(origRowId)}
                               );
@@ -327,6 +387,108 @@ jobs:
           }
           EOF
 
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/SyncHoldActivity.java
+          package com.custom.callredirect;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
+
+          public class SyncHoldActivity extends Activity {
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  root.setBackgroundColor(Color.parseColor("#121820"));
+                  int pad = (int) (24 * getResources().getDisplayMetrics().density);
+                  root.setPadding(pad, pad, pad, pad);
+
+                  ProgressBar pb = new ProgressBar(this);
+                  root.addView(pb);
+
+                  TextView tv = new TextView(this);
+                  tv.setText("Syncing Call Log...");
+                  tv.setTextColor(Color.WHITE);
+                  tv.setTextSize(17);
+                  tv.setGravity(Gravity.CENTER);
+                  tv.setPadding(0, pad / 2, 0, 0);
+                  root.addView(tv);
+
+                  setContentView(root);
+
+                  // Ensure CallLog is committed before returning to Jio FSM
+                  handler.postDelayed(new Runnable() {
+                      @Override
+                      public void run() {
+                          RedirectState st = RedirectState.loadActive(SyncHoldActivity.this);
+                          if (st != null) {
+                              long base = (st.offhookMs > 0L) ? st.offhookMs : st.startMs;
+                              long dur = Math.max(1L, (System.currentTimeMillis() - base) / 1000L);
+                              CallLogFixer.syncCustomerCallLog(SyncHoldActivity.this, st, dur, true);
+                              RedirectState.clear(SyncHoldActivity.this);
+                          }
+                          finish();
+                      }
+                  }, 1400);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  handler.removeCallbacksAndMessages(null);
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/CallSyncAccessibilityService.java
+          package com.custom.callredirect;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Intent;
+          import android.view.accessibility.AccessibilityEvent;
+
+          public class CallSyncAccessibilityService extends AccessibilityService {
+
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) {
+                  if (event == null || event.getPackageName() == null) return;
+                  String pkg = event.getPackageName().toString().toLowerCase();
+
+                  // Ignore dialer/telecom/systemui and our own app
+                  if (pkg.contains("dialer") || pkg.contains("telecom") || pkg.contains("incallui")
+                          || pkg.contains("systemui") || pkg.equals(getPackageName().toLowerCase())) {
+                      return;
+                  }
+
+                  if (RedirectState.shouldLaunchHold(this)) {
+                      RedirectState.markHoldLaunched(this);
+                      try {
+                          Intent hold = new Intent(this, SyncHoldActivity.class);
+                          hold.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                          startActivity(hold);
+                      } catch (Exception ignored) {
+                      }
+                  }
+              }
+
+              @Override
+              public void onInterrupt() {
+              }
+          }
+          EOF
+
           cat << 'EOF' > build_proj/app/src/main/java/com/custom/callredirect/PhoneStateReceiver.java
           package com.custom.callredirect;
 
@@ -354,6 +516,16 @@ jobs:
                           long base = (st.offhookMs > 0L) ? st.offhookMs : st.startMs;
                           final long dur = Math.max(1L, (System.currentTimeMillis() - base) / 1000L);
 
+                          if (RedirectState.shouldLaunchHold(appCtx)) {
+                              RedirectState.markHoldLaunched(appCtx);
+                              try {
+                                  Intent hold = new Intent(appCtx, SyncHoldActivity.class);
+                                  hold.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                                  appCtx.startActivity(hold);
+                              } catch (Exception ignored) {
+                              }
+                          }
+
                           Executors.newSingleThreadExecutor().execute(new Runnable() {
                               @Override
                               public void run() {
@@ -361,7 +533,7 @@ jobs:
                                       CallLogFixer.syncCustomerCallLog(appCtx, st, dur, false);
                                       Thread.sleep(450);
                                       CallLogFixer.syncCustomerCallLog(appCtx, st, dur, true);
-                                      Thread.sleep(800);
+                                      Thread.sleep(700);
                                       CallLogFixer.syncCustomerCallLog(appCtx, st, dur, true);
                                       RedirectState.clear(appCtx);
                                   } catch (Exception ignored) {
@@ -435,6 +607,7 @@ jobs:
           import android.Manifest;
           import android.app.Activity;
           import android.app.role.RoleManager;
+          import android.content.ComponentName;
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
@@ -443,6 +616,7 @@ jobs:
           import android.provider.CallLog;
           import android.provider.Settings;
           import android.text.InputType;
+          import android.text.TextUtils;
           import android.view.View;
           import android.widget.Button;
           import android.widget.CompoundButton;
@@ -475,7 +649,7 @@ jobs:
                   layout.setPadding(pad, pad, pad, pad);
 
                   TextView title = new TextView(this);
-                  title.setText("Call Redirect v7 (goAsync Fix)");
+                  title.setText("Call Redirect v8 (Sync Hold)");
                   title.setTextSize(21);
                   title.setPadding(0, 0, 0, pad / 2);
                   layout.addView(title);
@@ -509,8 +683,18 @@ jobs:
                   });
                   layout.addView(permBtn);
 
+                  Button accBtn = new Button(this);
+                  accBtn.setText("3. Enable Sync Helper (Accessibility)");
+                  accBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                      }
+                  });
+                  layout.addView(accBtn);
+
                   TextView label = new TextView(this);
-                  label.setText("\n3. Target Number (198):");
+                  label.setText("\n4. Target Number (198):");
                   label.setTextSize(15);
                   layout.addView(label);
 
@@ -521,7 +705,7 @@ jobs:
                   layout.addView(numberInput);
 
                   enableSwitch = new Switch(this);
-                  enableSwitch.setText("4. Redirect ON / OFF");
+                  enableSwitch.setText("5. Redirect ON / OFF");
                   enableSwitch.setTextSize(16);
                   enableSwitch.setPadding(0, pad / 2, 0, pad / 2);
                   enableSwitch.setChecked(prefs.getBoolean("enabled", false));
@@ -579,6 +763,23 @@ jobs:
                   updateUI();
               }
 
+              private boolean isAccessibilityEnabled() {
+                  ComponentName expected = new ComponentName(this, CallSyncAccessibilityService.class);
+                  String enabledServices = Settings.Secure.getString(
+                          getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+                  if (enabledServices == null) return false;
+                  TextUtils.SimpleStringSplitter splitter = new TextUtils.SimpleStringSplitter(':');
+                  splitter.setString(enabledServices);
+                  while (splitter.hasNext()) {
+                      String compStr = splitter.next();
+                      ComponentName enabled = ComponentName.unflattenFromString(compStr);
+                      if (enabled != null && enabled.equals(expected)) {
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
               private void requestRedirectRole() {
                   RoleManager rm = getSystemService(RoleManager.class);
                   if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_CALL_REDIRECTION)) {
@@ -615,13 +816,11 @@ jobs:
                           int idxNum = c.getColumnIndex(CallLog.Calls.NUMBER);
                           int idxDur = c.getColumnIndex(CallLog.Calls.DURATION);
                           int idxType = c.getColumnIndex(CallLog.Calls.TYPE);
-                          int idxVia = c.getColumnIndex("via_number");
                           String num = idxNum >= 0 ? c.getString(idxNum) : "?";
                           String dur = idxDur >= 0 ? c.getString(idxDur) : "?";
                           String type = idxType >= 0 ? c.getString(idxType) : "?";
-                          String via = idxVia >= 0 ? c.getString(idxVia) : "none";
                           c.close();
-                          return "Num=" + num + " | Dur=" + dur + "s | Type=" + type + " | Via=" + via;
+                          return "Num=" + num + " | Dur=" + dur + "s | Type=" + type;
                       }
                       if (c != null) c.close();
                   } catch (Exception e) {
@@ -635,10 +834,12 @@ jobs:
                   boolean held = rm != null && rm.isRoleHeld(RoleManager.ROLE_CALL_REDIRECTION);
                   boolean hasLog = checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
                   boolean hasPhone = checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED;
+                  boolean accOn = isAccessibilityEnabled();
                   boolean on = prefs.getBoolean("enabled", false);
                   String num = prefs.getString("target_number", "");
                   statusText.setText("Default Redirect App: " + (held ? "ACTIVE" : "NOT SET")
                           + "\nPermissions (Log & Phone): " + ((hasLog && hasPhone) ? "ALLOWED" : "NOT ALLOWED")
+                          + "\nSync Helper (Accessibility): " + (accOn ? "ACTIVE" : "NOT SET")
                           + "\nRedirect Mode: " + (on ? "ON (" + num + ")" : "OFF"));
                   lastLogText.setText("Last Redirect: " + prefs.getString("last_log", "None")
                           + "\nLast Log Fix: " + prefs.getString("last_fix", "None")
@@ -666,7 +867,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CallRedirect-v7
+          name: CallRedirect-v8
           path: build_proj/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish APK to Releases
@@ -674,4 +875,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "redirect-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "CallRedirect v7 (#${{ github.run_number }})" --notes "goAsync CallLog fixer + CallLog DB inspector"
+          gh release create "redirect-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "CallRedirect v8 (#${{ github.run_number }})" --notes "1.4s foreground SyncHoldActivity via AccessibilityService so Jio FSM reads committed CallLog"
