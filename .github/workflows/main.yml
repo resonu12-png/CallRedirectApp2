@@ -1,4 +1,4 @@
-name: Build MockDialer v6 JPN APK
+name: Build MockDialer v6.2 JPN APK
 
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Generate MockDialer v6 JPN Project
+      - name: Generate MockDialer v6.2 JPN Project
         run: |
           rm -rf build_proj
           mkdir -p build_proj/app/src/main/java/com/custom/mockdialer
@@ -34,7 +34,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "MockDialerV6JPN"
+          rootProject.name = "MockDialerV62JPN"
           include ':app'
           EOF
 
@@ -62,8 +62,8 @@ jobs:
                   applicationId "com.custom.mockdialer"
                   minSdk 29
                   targetSdk 33
-                  versionCode 7
-                  versionName "6.1-JPN"
+                  versionCode 8
+                  versionName "6.2-JPN"
               }
 
               buildTypes {
@@ -283,7 +283,7 @@ jobs:
                       final long startMs,
                       final long targetSec) {
 
-                  final HandlerThread ht = new HandlerThread("CallLogPatchWatcherJPN");
+                  final HandlerThread ht = new HandlerThread("CallLogPatchWatcherJPN62");
                   ht.start();
                   final Handler bgHandler = new Handler(ht.getLooper());
 
@@ -305,8 +305,7 @@ jobs:
                   } catch (Exception ignored) {
                   }
 
-                  // Extended delays for Android 11 Go (slow Telecom CallLog commit on 2GB RAM)
-                  long[] delays = new long[]{50L, 120L, 250L, 450L, 750L, 1100L, 1600L, 2200L, 3000L, 4000L, 5000L};
+                  long[] delays = new long[]{50L, 120L, 250L, 450L, 750L, 1100L, 1600L, 2200L, 3000L, 4200L, 5500L};
                   for (long d : delays) {
                       bgHandler.postDelayed(new Runnable() {
                           @Override
@@ -325,7 +324,7 @@ jobs:
                           }
                           ht.quitSafely();
                       }
-                  }, 6000L);
+                  }, 6500L);
               }
 
               public static void insertFallbackRow(Context ctx, String origNumber, long startMs, long targetDurationSec) {
@@ -354,17 +353,157 @@ jobs:
           cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/MyInCallService.java
           package com.custom.mockdialer;
 
+          import android.content.Context;
           import android.content.Intent;
           import android.content.SharedPreferences;
+          import android.os.Handler;
+          import android.os.Looper;
           import android.telecom.Call;
           import android.telecom.InCallService;
+          import android.telephony.PhoneStateListener;
+          import android.telephony.TelephonyManager;
           import java.text.SimpleDateFormat;
           import java.util.Date;
           import java.util.Locale;
+          import java.util.concurrent.atomic.AtomicBoolean;
 
           public class MyInCallService extends InCallService {
 
               public static Call activeRealCall = null;
+
+              private void appendTrace(SharedPreferences prefs, StringBuilder sb, String tag) {
+                  if (sb.length() > 0) sb.append(" > ");
+                  sb.append(tag);
+                  prefs.edit().putString("state_trace", sb.toString()).commit();
+              }
+
+              private void handleFakeCallWithOffhook(
+                      final Call call,
+                      final String number,
+                      final long prevMaxId,
+                      final long startMs,
+                      final long targetSec,
+                      final long holdMs) {
+
+                  final Context appCtx = getApplicationContext();
+                  final SharedPreferences prefs = getSharedPreferences("mock_prefs", MODE_PRIVATE);
+                  final Handler mainHandler = new Handler(Looper.getMainLooper());
+                  final AtomicBoolean disconnectScheduled = new AtomicBoolean(false);
+                  final AtomicBoolean disconnected = new AtomicBoolean(false);
+                  final AtomicBoolean sawOffhook = new AtomicBoolean(false);
+                  final StringBuilder trace = new StringBuilder();
+
+                  appendTrace(prefs, trace, "ADD(s=" + call.getState() + ")");
+
+                  final TelephonyManager tm = (TelephonyManager) getSystemService(TELEPHONY_SERVICE);
+                  final Call.Callback[] cbHolder = new Call.Callback[1];
+                  final PhoneStateListener[] pslHolder = new PhoneStateListener[1];
+
+                  final Runnable cleanup = new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              if (cbHolder[0] != null) call.unregisterCallback(cbHolder[0]);
+                          } catch (Exception ignored) {
+                          }
+                          try {
+                              if (tm != null && pslHolder[0] != null) {
+                                  tm.listen(pslHolder[0], PhoneStateListener.LISTEN_NONE);
+                              }
+                          } catch (Exception ignored) {
+                          }
+                      }
+                  };
+
+                  final Runnable doDisconnect = new Runnable() {
+                      @Override
+                      public void run() {
+                          if (!disconnected.compareAndSet(false, true)) return;
+                          long dt = System.currentTimeMillis() - startMs;
+                          appendTrace(prefs, trace, "DISC(" + dt + "ms)");
+                          CallLogPatcher.startWatcher(appCtx, number, prevMaxId, startMs, targetSec);
+                          try {
+                              call.disconnect();
+                          } catch (Exception ignored) {
+                          }
+                          // Keep PhoneStateListener alive 1.5s to confirm IDLE broadcast
+                          mainHandler.postDelayed(cleanup, 1500L);
+                      }
+                  };
+
+                  final Runnable scheduleDisconnect = new Runnable() {
+                      @Override
+                      public void run() {
+                          if (!disconnectScheduled.compareAndSet(false, true)) return;
+                          mainHandler.postDelayed(doDisconnect, holdMs);
+                      }
+                  };
+
+                  cbHolder[0] = new Call.Callback() {
+                      @Override
+                      public void onStateChanged(Call c, int state) {
+                          if (state == Call.STATE_DIALING) {
+                              appendTrace(prefs, trace, "DIALING");
+                              scheduleDisconnect.run();
+                          } else if (state == Call.STATE_ACTIVE) {
+                              appendTrace(prefs, trace, "ACTIVE");
+                              doDisconnect.run();
+                          } else if (state == Call.STATE_DISCONNECTED) {
+                              appendTrace(prefs, trace, "CALL_DISC");
+                          }
+                      }
+                  };
+                  try {
+                      call.registerCallback(cbHolder[0]);
+                  } catch (Exception ignored) {
+                  }
+
+                  try {
+                      if (tm != null) {
+                          pslHolder[0] = new PhoneStateListener() {
+                              @Override
+                              public void onCallStateChanged(int state, String phoneNumber) {
+                                  if (state == TelephonyManager.CALL_STATE_OFFHOOK) {
+                                      if (sawOffhook.compareAndSet(false, true)) {
+                                          appendTrace(prefs, trace, "OFFHOOK");
+                                          scheduleDisconnect.run();
+                                      }
+                                  } else if (state == TelephonyManager.CALL_STATE_IDLE) {
+                                      if (sawOffhook.get() || disconnected.get()) {
+                                          appendTrace(prefs, trace, "IDLE");
+                                      }
+                                  }
+                              }
+                          };
+                          tm.listen(pslHolder[0], PhoneStateListener.LISTEN_CALL_STATE);
+                          if (tm.getCallState() == TelephonyManager.CALL_STATE_OFFHOOK) {
+                              if (sawOffhook.compareAndSet(false, true)) {
+                                  appendTrace(prefs, trace, "OFFHOOK_NOW");
+                                  scheduleDisconnect.run();
+                              }
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  }
+
+                  // If call is already DIALING when added, schedule disconnect after holdMs
+                  if (call.getState() == Call.STATE_DIALING) {
+                      appendTrace(prefs, trace, "DIALING_NOW");
+                      scheduleDisconnect.run();
+                  }
+
+                  // Hard safety cap so call never stays connected long enough to ring customer
+                  long maxWait = Math.min(2200L, Math.max(1200L, holdMs + 900L));
+                  mainHandler.postDelayed(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (!disconnected.get()) {
+                              appendTrace(prefs, trace, "MAXCAP");
+                              doDisconnect.run();
+                          }
+                      }
+                  }, maxWait);
+              }
 
               @Override
               public void onCallAdded(Call call) {
@@ -376,6 +515,9 @@ jobs:
                   boolean waitFull = prefs.getBoolean("wait_full_timer", true);
                   long minSec = prefs.getLong("min_sec", 35L);
                   long maxSec = prefs.getLong("max_sec", 55L);
+                  long holdMs = prefs.getLong("offhook_hold_ms", 350L);
+                  if (holdMs < 50L) holdMs = 50L;
+                  if (holdMs > 1500L) holdMs = 1500L;
                   long targetSec = CallLogPatcher.pickRandomSeconds(minSec, maxSec);
 
                   String number = "Unknown";
@@ -392,18 +534,13 @@ jobs:
                   if (fakeEnabled) {
                       long prevMaxId = CallLogPatcher.getLatestRowId(getApplicationContext());
                       prefs.edit()
-                              .putString("last_call", timeStr + " | " + (waitFull ? "LIVE-TIMER" : "FAST") + " | " + number + " (" + targetSec + "s)")
-                              .putString("last_fix", "Patching " + targetSec + "s...")
+                              .putString("last_call", timeStr + " | " + (waitFull ? "LIVE" : "FAST") + " | " + number + " (" + targetSec + "s)")
+                              .putString("last_fix", "Waiting OFFHOOK (" + holdMs + "ms)...")
+                              .putString("state_trace", "Starting...")
                               .commit();
 
-                      // Start watcher on Application context before disconnecting call
-                      CallLogPatcher.startWatcher(getApplicationContext(), number, prevMaxId, startMs, targetSec);
-
-                      try {
-                          call.disconnect();
-                      } catch (Exception ignored) {
-                      }
                       activeRealCall = null;
+                      handleFakeCallWithOffhook(call, number, prevMaxId, startMs, targetSec, holdMs);
                   } else {
                       activeRealCall = call;
                       prefs.edit().putString("last_call", timeStr + " | REAL | " + number).commit();
@@ -462,6 +599,7 @@ jobs:
 
               private TextView timerText;
               private TextView targetInfoText;
+              private TextView traceText;
               private TextView statusText;
               private Call.Callback realCallCallback;
 
@@ -485,6 +623,9 @@ jobs:
                       if (isFake) {
                           SharedPreferences prefs = getSharedPreferences("mock_prefs", MODE_PRIVATE);
                           String fixStatus = prefs.getString("last_fix", "Patching Call Log...");
+                          String trace = prefs.getString("state_trace", "");
+
+                          traceText.setText("Trace: " + trace);
 
                           if (waitFull) {
                               if (elapsedMs >= targetSec * 1000L) {
@@ -530,12 +671,12 @@ jobs:
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setGravity(Gravity.CENTER);
                   root.setBackgroundColor(Color.parseColor("#101720"));
-                  int pad = (int) (24 * getResources().getDisplayMetrics().density);
+                  int pad = (int) (22 * getResources().getDisplayMetrics().density);
                   root.setPadding(pad, pad, pad, pad);
 
                   TextView badge = new TextView(this);
                   badge.setText(isFake
-                          ? (waitFull ? "LIVE CALL TIMER (JPN)" : "FAST PATCH (JPN)")
+                          ? (waitFull ? "LIVE CALL TIMER (JPN v6.2)" : "FAST PATCH (JPN v6.2)")
                           : "REAL CALL");
                   badge.setTextColor(isFake ? Color.parseColor("#4ADE80") : Color.parseColor("#60A5FA"));
                   badge.setTextSize(14);
@@ -563,11 +704,19 @@ jobs:
                   targetInfoText.setTextColor(Color.parseColor("#38BDF8"));
                   targetInfoText.setTextSize(15);
                   targetInfoText.setGravity(Gravity.CENTER);
-                  targetInfoText.setPadding(0, 0, 0, pad / 3);
+                  targetInfoText.setPadding(0, 0, 0, pad / 4);
                   root.addView(targetInfoText);
 
+                  traceText = new TextView(this);
+                  traceText.setText("");
+                  traceText.setTextColor(Color.parseColor("#FACC15"));
+                  traceText.setTextSize(12);
+                  traceText.setGravity(Gravity.CENTER);
+                  traceText.setPadding(0, 0, 0, pad / 4);
+                  root.addView(traceText);
+
                   statusText = new TextView(this);
-                  statusText.setText(isFake ? "Syncing Call Log..." : "Call in progress...");
+                  statusText.setText(isFake ? "Waiting OFFHOOK..." : "Call in progress...");
                   statusText.setTextColor(Color.parseColor("#94A3B8"));
                   statusText.setTextSize(13);
                   statusText.setGravity(Gravity.CENTER);
@@ -603,7 +752,7 @@ jobs:
                           public void run() {
                               closeScreen();
                           }
-                      }, 2200L);
+                      }, 3200L);
                   } else if (!isFake && MyInCallService.activeRealCall != null) {
                       realCallCallback = new Call.Callback() {
                           @Override
@@ -670,6 +819,7 @@ jobs:
               private TextView debugText;
               private EditText minSecInput;
               private EditText maxSecInput;
+              private EditText holdMsInput;
               private Switch waitFullSwitch;
               private Switch fakeSwitch;
 
@@ -713,13 +863,13 @@ jobs:
                   layout.setPadding(pad, pad, pad, pad);
 
                   TextView title = new TextView(this);
-                  title.setText("Mock Dialer v6 (JPN Edition)");
-                  title.setTextSize(20);
+                  title.setText("Mock Dialer v6.2 (JPN OFFHOOK Fix)");
+                  title.setTextSize(19);
                   title.setPadding(0, 0, 0, pad / 2);
                   layout.addView(title);
 
                   statusText = new TextView(this);
-                  statusText.setTextSize(14);
+                  statusText.setTextSize(13);
                   statusText.setPadding(0, 0, 0, pad / 2);
                   layout.addView(statusText);
 
@@ -765,7 +915,7 @@ jobs:
                   layout.addView(batBtn);
 
                   TextView rangeLabel = new TextView(this);
-                  rangeLabel.setText("\n4. Random Call Duration Range (seconds):\n(Fixed ke liye Min aur Max same daalein)");
+                  rangeLabel.setText("\n4. Random Duration Range (sec) & OFFHOOK Hold (ms):");
                   rangeLabel.setTextSize(14);
                   layout.addView(rangeLabel);
 
@@ -774,22 +924,32 @@ jobs:
 
                   minSecInput = new EditText(this);
                   minSecInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-                  minSecInput.setHint("Min (e.g. 35)");
+                  minSecInput.setHint("Min");
                   minSecInput.setText(String.valueOf(prefs.getLong("min_sec", 35L)));
                   minSecInput.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
                   rangeRow.addView(minSecInput);
 
                   TextView toLabel = new TextView(this);
-                  toLabel.setText("  to  ");
-                  toLabel.setTextSize(15);
+                  toLabel.setText(" to ");
                   rangeRow.addView(toLabel);
 
                   maxSecInput = new EditText(this);
                   maxSecInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-                  maxSecInput.setHint("Max (e.g. 55)");
+                  maxSecInput.setHint("Max");
                   maxSecInput.setText(String.valueOf(prefs.getLong("max_sec", 55L)));
                   maxSecInput.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
                   rangeRow.addView(maxSecInput);
+
+                  TextView holdLabel = new TextView(this);
+                  holdLabel.setText("  Hold(ms): ");
+                  rangeRow.addView(holdLabel);
+
+                  holdMsInput = new EditText(this);
+                  holdMsInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  holdMsInput.setHint("350");
+                  holdMsInput.setText(String.valueOf(prefs.getLong("offhook_hold_ms", 350L)));
+                  holdMsInput.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  rangeRow.addView(holdMsInput);
 
                   layout.addView(rangeRow);
 
@@ -831,7 +991,7 @@ jobs:
                   layout.addView(saveBtn);
 
                   debugText = new TextView(this);
-                  debugText.setTextSize(13);
+                  debugText.setTextSize(12);
                   debugText.setPadding(0, pad / 2, 0, 0);
                   layout.addView(debugText);
 
@@ -843,6 +1003,7 @@ jobs:
               private void saveCurrentSettings() {
                   long minSec = 35L;
                   long maxSec = 55L;
+                  long holdMs = 350L;
                   try {
                       minSec = Long.parseLong(minSecInput.getText().toString().trim());
                   } catch (Exception ignored) {
@@ -851,12 +1012,19 @@ jobs:
                       maxSec = Long.parseLong(maxSecInput.getText().toString().trim());
                   } catch (Exception ignored) {
                   }
+                  try {
+                      holdMs = Long.parseLong(holdMsInput.getText().toString().trim());
+                  } catch (Exception ignored) {
+                  }
                   if (minSec < 1L) minSec = 1L;
                   if (maxSec < minSec) maxSec = minSec;
+                  if (holdMs < 50L) holdMs = 50L;
+                  if (holdMs > 1500L) holdMs = 1500L;
 
                   prefs.edit()
                           .putLong("min_sec", minSec)
                           .putLong("max_sec", maxSec)
+                          .putLong("offhook_hold_ms", holdMs)
                           .putBoolean("wait_full_timer", waitFullSwitch.isChecked())
                           .putBoolean("enabled", fakeSwitch.isChecked())
                           .commit();
@@ -957,18 +1125,20 @@ jobs:
                   boolean waitFull = prefs.getBoolean("wait_full_timer", true);
                   long minSec = prefs.getLong("min_sec", 35L);
                   long maxSec = prefs.getLong("max_sec", 55L);
+                  long holdMs = prefs.getLong("offhook_hold_ms", 350L);
 
-                  String rangeStr = (minSec == maxSec) ? (minSec + "s fixed") : (minSec + "s - " + maxSec + "s random");
+                  String rangeStr = (minSec == maxSec) ? (minSec + "s") : (minSec + "s-" + maxSec + "s");
 
                   statusText.setText(
                           "Default Phone App: " + (held ? "ACTIVE" : "NOT SET") +
-                          "\nPermissions (Log & Phone): " + ((hasLog && hasPhone) ? "ALLOWED" : "NOT ALLOWED") +
-                          "\nBattery Optimization: " + (noOpt ? "NOT OPTIMIZED (OK)" : "OPTIMIZED (SET DON'T)") +
-                          "\nTimer Behavior: " + (waitFull ? "FULL LIVE WAIT (" + rangeStr + ")" : "FAST 2.2s (" + rangeStr + ")") +
-                          "\nMock Patch Mode: " + (on ? "ON" : "OFF")
+                          "\nPermissions: " + ((hasLog && hasPhone) ? "ALLOWED" : "NOT ALLOWED") +
+                          "\nBattery Opt: " + (noOpt ? "NOT OPTIMIZED" : "OPTIMIZED") +
+                          "\nMode: " + (waitFull ? "FULL WAIT" : "FAST 3.2s") + " (" + rangeStr + ", Hold=" + holdMs + "ms)" +
+                          "\nMock Patch: " + (on ? "ON" : "OFF")
                   );
                   debugText.setText(
                           "Last Call: " + prefs.getString("last_call", "None") +
+                          "\nState Trace: " + prefs.getString("state_trace", "None") +
                           "\nPatch Status: " + prefs.getString("last_fix", "None") +
                           "\nTop CallLog DB: " + getTopCallLogInfo()
                   );
@@ -995,7 +1165,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MockDialer-v6-JPN
+          name: MockDialer-v6.2-JPN
           path: build_proj/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish APK to Releases
@@ -1003,4 +1173,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "mockdialer-jpn-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "MockDialer v6 JPN (#${{ github.run_number }})" --notes "Android 11 Go / JPN optimized build with 6s CallLog watcher and Battery Optimization control"
+          gh release create "mockdialer-jpn-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "MockDialer v6.2 JPN (#${{ github.run_number }})" --notes "Wait for DIALING/OFFHOOK before disconnect + live state trace for Android 11 Go"
