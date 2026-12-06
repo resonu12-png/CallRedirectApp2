@@ -1,4 +1,4 @@
-name: Build VirtualLine v1 APK
+name: Build MockDialer v4 APK
 
 on:
   push:
@@ -14,10 +14,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Generate VirtualLine Project
+      - name: Generate MockDialer v4 Project
         run: |
           rm -rf build_proj
-          mkdir -p build_proj/app/src/main/java/com/custom/virtualline
+          mkdir -p build_proj/app/src/main/java/com/custom/mockdialer
 
           cat << 'EOF' > build_proj/settings.gradle
           pluginManagement {
@@ -34,7 +34,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "VirtualLine"
+          rootProject.name = "MockDialerV4"
           include ':app'
           EOF
 
@@ -55,15 +55,15 @@ jobs:
           }
 
           android {
-              namespace 'com.custom.virtualline'
+              namespace 'com.custom.mockdialer'
               compileSdk 34
 
               defaultConfig {
-                  applicationId "com.custom.virtualline"
+                  applicationId "com.custom.mockdialer"
                   minSdk 29
-                  targetSdk 33
-                  versionCode 1
-                  versionName "1.0"
+                  targetSdk 34
+                  versionCode 4
+                  versionName "4.0"
               }
 
               buildTypes {
@@ -86,14 +86,16 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+              <uses-permission android:name="android.permission.READ_CALL_LOG" />
+              <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
               <uses-permission android:name="android.permission.READ_PHONE_STATE" />
               <uses-permission android:name="android.permission.CALL_PHONE" />
-              <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
               <application
                   android:allowBackup="true"
                   android:icon="@android:drawable/sym_action_call"
-                  android:label="Virtual Line"
+                  android:label="Mock Dialer"
                   android:theme="@android:style/Theme.DeviceDefault.Light">
 
                   <activity
@@ -103,15 +105,37 @@ jobs:
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.DIAL" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.DIAL" />
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="tel" />
+                      </intent-filter>
                   </activity>
 
+                  <activity
+                      android:name=".FakeCallActivity"
+                      android:exported="false"
+                      android:taskAffinity="com.custom.mockdialer.fakecall"
+                      android:excludeFromRecents="true"
+                      android:finishOnTaskLaunch="true"
+                      android:launchMode="singleTop"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
                   <service
-                      android:name=".VirtualConnectionService"
-                      android:label="Virtual Line"
+                      android:name=".MyInCallService"
                       android:exported="true"
-                      android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+                      android:permission="android.permission.BIND_INCALL_SERVICE">
+                      <meta-data
+                          android:name="android.telecom.IN_CALL_SERVICE_UI"
+                          android:value="true" />
                       <intent-filter>
-                          <action android:name="android.telecom.ConnectionService" />
+                          <action android:name="android.telecom.InCallService" />
                       </intent-filter>
                   </service>
 
@@ -119,127 +143,492 @@ jobs:
           </manifest>
           EOF
 
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/virtualline/VirtualConnectionService.java
-          package com.custom.virtualline;
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/CallLogUpdater.java
+          package com.custom.mockdialer;
 
+          import android.Manifest;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.provider.CallLog;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class CallLogUpdater {
+
+              private static String last10(String num) {
+                  if (num == null) return "";
+                  String d = num.replaceAll("[^0-9]", "");
+                  if (d.length() > 10) return d.substring(d.length() - 10);
+                  return d;
+              }
+
+              private static String[] findFallbackAccount(Context ctx) {
+                  if (ctx.checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+                      return null;
+                  }
+                  Cursor c = null;
+                  try {
+                      c = ctx.getContentResolver().query(
+                              CallLog.Calls.CONTENT_URI,
+                              new String[]{
+                                      CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME,
+                                      CallLog.Calls.PHONE_ACCOUNT_ID
+                              },
+                              CallLog.Calls.TYPE + " = ?",
+                              new String[]{String.valueOf(CallLog.Calls.OUTGOING_TYPE)},
+                              CallLog.Calls.DATE + " DESC"
+                      );
+                      if (c != null) {
+                          while (c.moveToNext()) {
+                              String comp = c.getString(0);
+                              String accId = c.getString(1);
+                              if (comp != null && !comp.isEmpty() && accId != null && !accId.isEmpty()) {
+                                  return new String[]{comp, accId};
+                              }
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  return null;
+              }
+
+              public static String commitDuration(
+                      Context ctx,
+                      String origNumber,
+                      long startMs,
+                      long durationSec,
+                      String accComp,
+                      String accId) {
+
+                  if (origNumber == null || origNumber.trim().isEmpty()) return "Empty number";
+                  if (ctx.checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+                      return "No WRITE_CALL_LOG permission";
+                  }
+
+                  boolean canRead = ctx.checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
+                  String targetLast10 = last10(origNumber);
+                  long primaryRowId = -1;
+                  List<Long> duplicateIds = new ArrayList<>();
+
+                  if (canRead && !targetLast10.isEmpty()) {
+                      Cursor c = null;
+                      try {
+                          c = ctx.getContentResolver().query(
+                                  CallLog.Calls.CONTENT_URI,
+                                  new String[]{CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.DATE},
+                                  CallLog.Calls.DATE + " >= ?",
+                                  new String[]{String.valueOf(startMs - 15000L)},
+                                  CallLog.Calls.DATE + " DESC"
+                          );
+                          if (c != null) {
+                              while (c.moveToNext()) {
+                                  long id = c.getLong(0);
+                                  String num = c.getString(1);
+                                  if (last10(num).equals(targetLast10)) {
+                                      if (primaryRowId == -1) {
+                                          primaryRowId = id;
+                                      } else {
+                                          duplicateIds.add(id);
+                                      }
+                                  }
+                              }
+                          }
+                      } catch (Exception ignored) {
+                      } finally {
+                          if (c != null) c.close();
+                      }
+                  }
+
+                  String resultMsg;
+                  try {
+                      if (primaryRowId != -1) {
+                          // Update Telecom's own Jio-SIM row in-place so account metadata stays intact
+                          ContentValues cv = new ContentValues();
+                          cv.put(CallLog.Calls.DURATION, durationSec);
+                          cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
+                          cv.put(CallLog.Calls.NEW, 1);
+                          int updated = ctx.getContentResolver().update(
+                                  CallLog.Calls.CONTENT_URI,
+                                  cv,
+                                  CallLog.Calls._ID + " = ?",
+                                  new String[]{String.valueOf(primaryRowId)}
+                          );
+                          for (Long dupId : duplicateIds) {
+                              ctx.getContentResolver().delete(
+                                      CallLog.Calls.CONTENT_URI,
+                                      CallLog.Calls._ID + " = ?",
+                                      new String[]{String.valueOf(dupId)}
+                              );
+                          }
+                          resultMsg = origNumber + " -> " + durationSec + "s (in-place row=" + primaryRowId + ", u=" + updated + ")";
+                      } else {
+                          if (accComp == null || accId == null) {
+                              String[] fallback = findFallbackAccount(ctx);
+                              if (fallback != null) {
+                                  accComp = fallback[0];
+                                  accId = fallback[1];
+                              }
+                          }
+                          ContentValues cv = new ContentValues();
+                          cv.put(CallLog.Calls.NUMBER, origNumber);
+                          cv.put(CallLog.Calls.DATE, startMs + 500L);
+                          cv.put(CallLog.Calls.DURATION, durationSec);
+                          cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
+                          cv.put(CallLog.Calls.NEW, 1);
+                          if (accComp != null && accId != null) {
+                              cv.put(CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME, accComp);
+                              cv.put(CallLog.Calls.PHONE_ACCOUNT_ID, accId);
+                          }
+                          try {
+                              ctx.getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
+                          } catch (Exception e) {
+                              cv.remove(CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME);
+                              cv.remove(CallLog.Calls.PHONE_ACCOUNT_ID);
+                              ctx.getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
+                          }
+                          resultMsg = origNumber + " -> " + durationSec + "s (inserted fresh)";
+                      }
+                  } catch (Exception e) {
+                      resultMsg = "Err: " + e.getMessage();
+                  }
+
+                  SharedPreferences prefs = ctx.getSharedPreferences("mock_prefs", Context.MODE_PRIVATE);
+                  prefs.edit().putString("last_fix", resultMsg).commit();
+                  return resultMsg;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/MyInCallService.java
+          package com.custom.mockdialer;
+
+          import android.content.Intent;
           import android.content.SharedPreferences;
           import android.net.Uri;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.telecom.Connection;
-          import android.telecom.ConnectionRequest;
-          import android.telecom.ConnectionService;
-          import android.telecom.DisconnectCause;
+          import android.telecom.Call;
+          import android.telecom.InCallService;
           import android.telecom.PhoneAccountHandle;
-          import android.telecom.TelecomManager;
           import java.text.SimpleDateFormat;
           import java.util.Date;
           import java.util.Locale;
 
-          public class VirtualConnectionService extends ConnectionService {
+          public class MyInCallService extends InCallService {
+
+              public static Call activeRealCall = null;
 
               @Override
-              public Connection onCreateOutgoingConnection(
-                      PhoneAccountHandle connectionManagerPhoneAccount,
-                      ConnectionRequest request) {
+              public void onCallAdded(Call call) {
+                  super.onCallAdded(call);
+                  if (call == null) return;
 
-                  Uri address = (request != null) ? request.getAddress() : null;
-                  String num = (address != null && address.getSchemeSpecificPart() != null)
-                          ? address.getSchemeSpecificPart() : "Unknown";
+                  SharedPreferences prefs = getSharedPreferences("mock_prefs", MODE_PRIVATE);
+                  boolean fakeEnabled = prefs.getBoolean("enabled", false);
 
-                  SharedPreferences prefs = getSharedPreferences("vline_prefs", MODE_PRIVATE);
-                  String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
-                  prefs.edit().putString("last_call", timeStr + " | " + num).apply();
+                  String number = "Unknown";
+                  String accComp = null;
+                  String accId = null;
 
-                  final VirtualConnection conn = new VirtualConnection();
-                  if (address != null) {
-                      conn.setAddress(address, TelecomManager.PRESENTATION_ALLOWED);
-                  }
-                  conn.setCallerDisplayName(num, TelecomManager.PRESENTATION_ALLOWED);
-                  conn.setConnectionCapabilities(
-                          Connection.CAPABILITY_MUTE
-                                  | Connection.CAPABILITY_HOLD
-                                  | Connection.CAPABILITY_SUPPORT_HOLD
-                  );
-                  conn.setAudioModeIsVoip(false);
-                  conn.setDialing();
-
-                  // Connect automatically after 1.5s so official Telecom timer starts
-                  new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                      @Override
-                      public void run() {
-                          if (conn.getState() != Connection.STATE_DISCONNECTED) {
-                              conn.setActive();
-                          }
+                  if (call.getDetails() != null) {
+                      Uri handle = call.getDetails().getHandle();
+                      if (handle != null && handle.getSchemeSpecificPart() != null) {
+                          number = handle.getSchemeSpecificPart().replaceAll("\\s+", "");
                       }
-                  }, 1500);
+                      PhoneAccountHandle pah = call.getDetails().getAccountHandle();
+                      if (pah != null) {
+                          if (pah.getComponentName() != null) {
+                              accComp = pah.getComponentName().flattenToString();
+                          }
+                          accId = pah.getId();
+                      }
+                  }
 
-                  return conn;
+                  long startMs = System.currentTimeMillis();
+                  String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
+
+                  if (fakeEnabled) {
+                      // Drop cellular call immediately before ringing customer
+                      try {
+                          call.disconnect();
+                      } catch (Exception ignored) {
+                      }
+                      activeRealCall = null;
+                      prefs.edit().putString("last_call", timeStr + " | FAKE | " + number).commit();
+                  } else {
+                      activeRealCall = call;
+                      prefs.edit().putString("last_call", timeStr + " | REAL | " + number).commit();
+                  }
+
+                  Intent i = new Intent(this, FakeCallActivity.class);
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  i.putExtra("number", number);
+                  i.putExtra("start_ms", startMs);
+                  i.putExtra("is_fake", fakeEnabled);
+                  i.putExtra("acc_comp", accComp);
+                  i.putExtra("acc_id", accId);
+                  try {
+                      startActivity(i);
+                  } catch (Exception ignored) {
+                  }
               }
 
-              private static class VirtualConnection extends Connection {
-                  @Override
-                  public void onDisconnect() {
-                      setDisconnected(new DisconnectCause(DisconnectCause.LOCAL));
-                      destroy();
-                  }
-
-                  @Override
-                  public void onAbort() {
-                      setDisconnected(new DisconnectCause(DisconnectCause.CANCELED));
-                      destroy();
-                  }
-
-                  @Override
-                  public void onHold() {
-                      setOnHold();
-                  }
-
-                  @Override
-                  public void onUnhold() {
-                      setActive();
+              @Override
+              public void onCallRemoved(Call call) {
+                  super.onCallRemoved(call);
+                  if (activeRealCall == call) {
+                      activeRealCall = null;
                   }
               }
           }
           EOF
 
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/virtualline/MainActivity.java
-          package com.custom.virtualline;
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/FakeCallActivity.java
+          package com.custom.mockdialer;
 
-          import android.Manifest;
           import android.app.Activity;
-          import android.content.ComponentName;
-          import android.content.Context;
-          import android.content.Intent;
-          import android.content.SharedPreferences;
-          import android.content.pm.PackageManager;
+          import android.graphics.Color;
           import android.os.Bundle;
-          import android.provider.Settings;
-          import android.telecom.PhoneAccount;
-          import android.telecom.PhoneAccountHandle;
-          import android.telecom.TelecomManager;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.telecom.Call;
+          import android.view.Gravity;
           import android.view.View;
           import android.widget.Button;
           import android.widget.LinearLayout;
-          import android.widget.ScrollView;
           import android.widget.TextView;
-          import android.widget.Toast;
+          import java.util.Locale;
+          import java.util.concurrent.Executors;
 
-          public class MainActivity extends Activity {
+          public class FakeCallActivity extends Activity {
 
-              private static final int REQ_PERMS = 1001;
-              private static final String ACCOUNT_ID = "virtual_line_1";
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private String number;
+              private long startMs;
+              private boolean isFake;
+              private String accComp;
+              private String accId;
+              private boolean ending = false;
+
+              private TextView timerText;
               private TextView statusText;
-              private TextView lastCallText;
-              private TelecomManager telecomManager;
-              private PhoneAccountHandle accountHandle;
+              private Button endBtn;
+              private Call.Callback realCallCallback;
+
+              private final Runnable ticker = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (ending) return;
+                      long sec = Math.max(0L, (System.currentTimeMillis() - startMs) / 1000L);
+                      long m = sec / 60;
+                      long s = sec % 60;
+                      timerText.setText(String.format(Locale.US, "%02d:%02d", m, s));
+                      handler.postDelayed(this, 500);
+                  }
+              };
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  telecomManager = (TelecomManager) getSystemService(Context.TELECOM_SERVICE);
-                  ComponentName cn = new ComponentName(this, VirtualConnectionService.class);
-                  accountHandle = new PhoneAccountHandle(cn, ACCOUNT_ID);
+
+                  number = getIntent().getStringExtra("number");
+                  if (number == null) number = "Unknown";
+                  startMs = getIntent().getLongExtra("start_ms", System.currentTimeMillis());
+                  isFake = getIntent().getBooleanExtra("is_fake", true);
+                  accComp = getIntent().getStringExtra("acc_comp");
+                  accId = getIntent().getStringExtra("acc_id");
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  root.setBackgroundColor(Color.parseColor("#101720"));
+                  int pad = (int) (28 * getResources().getDisplayMetrics().density);
+                  root.setPadding(pad, pad, pad, pad);
+
+                  TextView badge = new TextView(this);
+                  badge.setText(isFake ? "FAKE TIMER (NO RING)" : "REAL CALL");
+                  badge.setTextColor(isFake ? Color.parseColor("#4ADE80") : Color.parseColor("#60A5FA"));
+                  badge.setTextSize(14);
+                  badge.setGravity(Gravity.CENTER);
+                  root.addView(badge);
+
+                  TextView numView = new TextView(this);
+                  numView.setText(number);
+                  numView.setTextColor(Color.WHITE);
+                  numView.setTextSize(28);
+                  numView.setGravity(Gravity.CENTER);
+                  numView.setPadding(0, pad / 2, 0, pad / 3);
+                  root.addView(numView);
+
+                  timerText = new TextView(this);
+                  timerText.setText("00:00");
+                  timerText.setTextColor(Color.parseColor("#E2E8F0"));
+                  timerText.setTextSize(42);
+                  timerText.setGravity(Gravity.CENTER);
+                  timerText.setPadding(0, 0, 0, pad / 2);
+                  root.addView(timerText);
+
+                  statusText = new TextView(this);
+                  statusText.setText(isFake ? "Wait 15-20s, then tap End Call" : "Call in progress...");
+                  statusText.setTextColor(Color.parseColor("#94A3B8"));
+                  statusText.setTextSize(14);
+                  statusText.setGravity(Gravity.CENTER);
+                  statusText.setPadding(0, 0, 0, pad);
+                  root.addView(statusText);
+
+                  endBtn = new Button(this);
+                  endBtn.setText("END CALL");
+                  endBtn.setTextColor(Color.WHITE);
+                  endBtn.setBackgroundColor(Color.parseColor("#DC2626"));
+                  endBtn.setTextSize(18);
+                  endBtn.setPadding(pad, pad / 2, pad, pad / 2);
+                  endBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          handleEndCall();
+                      }
+                  });
+                  root.addView(endBtn);
+
+                  setContentView(root);
+                  handler.post(ticker);
+
+                  if (!isFake && MyInCallService.activeRealCall != null) {
+                      realCallCallback = new Call.Callback() {
+                          @Override
+                          public void onStateChanged(Call call, int state) {
+                              if (state == Call.STATE_DISCONNECTED) {
+                                  finishAndRemoveTask();
+                              }
+                          }
+                      };
+                      MyInCallService.activeRealCall.registerCallback(realCallCallback);
+                  }
+              }
+
+              private void handleEndCall() {
+                  if (ending) return;
+                  ending = true;
+                  handler.removeCallbacks(ticker);
+                  endBtn.setEnabled(false);
+
+                  if (!isFake) {
+                      if (MyInCallService.activeRealCall != null) {
+                          try {
+                              MyInCallService.activeRealCall.disconnect();
+                          } catch (Exception ignored) {
+                          }
+                      }
+                      finishAndRemoveTask();
+                      return;
+                  }
+
+                  final long elapsedSec = Math.max(1L, (System.currentTimeMillis() - startMs) / 1000L);
+                  statusText.setText("Syncing " + elapsedSec + "s to Call Log...");
+
+                  Executors.newSingleThreadExecutor().execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              // Update Telecom's Jio-SIM row in-place and wait for DB commit before returning to Jio FSM
+                              CallLogUpdater.commitDuration(getApplicationContext(), number, startMs, elapsedSec, accComp, accId);
+                              Thread.sleep(400);
+                              CallLogUpdater.commitDuration(getApplicationContext(), number, startMs, elapsedSec, accComp, accId);
+                              Thread.sleep(400);
+                          } catch (Exception ignored) {
+                          }
+                          handler.post(new Runnable() {
+                              @Override
+                              public void run() {
+                                  finishAndRemoveTask();
+                              }
+                          });
+                      }
+                  });
+              }
+
+              @Override
+              public void onBackPressed() {
+                  handleEndCall();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  handler.removeCallbacksAndMessages(null);
+                  if (realCallCallback != null && MyInCallService.activeRealCall != null) {
+                      try {
+                          MyInCallService.activeRealCall.unregisterCallback(realCallCallback);
+                      } catch (Exception ignored) {
+                      }
+                  }
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/MainActivity.java
+          package com.custom.mockdialer;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.role.RoleManager;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.CallLog;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.CompoundButton;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+
+              private static final int REQ_ROLE = 1001;
+              private static final int REQ_PERMS = 1002;
+              private SharedPreferences prefs;
+              private TextView statusText;
+              private TextView debugText;
+              private Switch fakeSwitch;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences("mock_prefs", MODE_PRIVATE);
+
+                  // If launched via ACTION_DIAL / tel: while Fake Mode is ON, open FakeCallActivity directly
+                  Intent incoming = getIntent();
+                  if (incoming != null && incoming.getData() != null
+                          && "tel".equalsIgnoreCase(incoming.getData().getScheme())
+                          && prefs.getBoolean("enabled", false)) {
+                      String num = incoming.getData().getSchemeSpecificPart();
+                      if (num != null && !num.trim().isEmpty()) {
+                          num = num.replaceAll("\\s+", "");
+                          String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
+                          prefs.edit().putString("last_call", timeStr + " | DIAL | " + num).commit();
+                          Intent f = new Intent(this, FakeCallActivity.class);
+                          f.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                          f.putExtra("number", num);
+                          f.putExtra("start_ms", System.currentTimeMillis());
+                          f.putExtra("is_fake", true);
+                          startActivity(f);
+                          finish();
+                          return;
+                      }
+                  }
 
                   ScrollView scrollView = new ScrollView(this);
                   LinearLayout layout = new LinearLayout(this);
@@ -248,8 +637,8 @@ jobs:
                   layout.setPadding(pad, pad, pad, pad);
 
                   TextView title = new TextView(this);
-                  title.setText("Virtual Line v1 (ConnectionService)");
-                  title.setTextSize(20);
+                  title.setText("Mock Dialer v4 (Samsung Fix)");
+                  title.setTextSize(21);
                   title.setPadding(0, 0, 0, pad / 2);
                   layout.addView(title);
 
@@ -258,12 +647,24 @@ jobs:
                   statusText.setPadding(0, 0, 0, pad / 2);
                   layout.addView(statusText);
 
+                  Button roleBtn = new Button(this);
+                  roleBtn.setText("1. Set as Default Phone App");
+                  roleBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          requestDialerRole();
+                      }
+                  });
+                  layout.addView(roleBtn);
+
                   Button permBtn = new Button(this);
-                  permBtn.setText("1. Allow Phone Permissions");
+                  permBtn.setText("2. Allow Call Log & Phone Permissions");
                   permBtn.setOnClickListener(new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
                           requestPermissions(new String[]{
+                                  Manifest.permission.READ_CALL_LOG,
+                                  Manifest.permission.WRITE_CALL_LOG,
                                   Manifest.permission.READ_PHONE_STATE,
                                   Manifest.permission.CALL_PHONE
                           }, REQ_PERMS);
@@ -271,85 +672,43 @@ jobs:
                   });
                   layout.addView(permBtn);
 
-                  Button regBtn = new Button(this);
-                  regBtn.setText("2. Register Virtual Calling Account");
-                  regBtn.setOnClickListener(new View.OnClickListener() {
+                  Button overlayBtn = new Button(this);
+                  overlayBtn.setText("3. Allow Appear on Top (Samsung)");
+                  overlayBtn.setOnClickListener(new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
-                          registerAccount();
+                          Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName()));
+                          startActivity(intent);
                       }
                   });
-                  layout.addView(regBtn);
+                  layout.addView(overlayBtn);
 
-                  Button settingsBtn = new Button(this);
-                  settingsBtn.setText("3. Open Calling Accounts Settings");
-                  settingsBtn.setOnClickListener(new View.OnClickListener() {
+                  fakeSwitch = new Switch(this);
+                  fakeSwitch.setText("4. Instant Fake Timer (No Call)");
+                  fakeSwitch.setTextSize(16);
+                  fakeSwitch.setPadding(0, pad / 2, 0, pad / 2);
+                  fakeSwitch.setChecked(prefs.getBoolean("enabled", false));
+                  fakeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                       @Override
-                      public void onClick(View v) {
-                          openCallingAccounts();
-                      }
-                  });
-                  layout.addView(settingsBtn);
-
-                  TextView hint = new TextView(this);
-                  hint.setText("\nSteps in Calling Accounts:\n- Open 'All calling accounts' -> Turn ON 'Virtual Line'\n- Set 'Make calls with' -> 'Virtual Line' (ya 'Ask first')");
-                  hint.setTextSize(13);
-                  hint.setPadding(0, pad / 2, 0, pad / 2);
-                  layout.addView(hint);
-
-                  Button unregBtn = new Button(this);
-                  unregBtn.setText("Disable / Remove Virtual Account");
-                  unregBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          try {
-                              if (telecomManager != null) {
-                                  telecomManager.unregisterPhoneAccount(accountHandle);
-                                  Toast.makeText(MainActivity.this, "Virtual Account Removed", Toast.LENGTH_SHORT).show();
-                              }
-                          } catch (Exception e) {
-                              Toast.makeText(MainActivity.this, "Err: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-                          }
+                      public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                          prefs.edit().putBoolean("enabled", isChecked).commit();
+                          Toast.makeText(MainActivity.this,
+                                  isChecked ? "Fake Timer ON" : "Fake Timer OFF (Real Calls)",
+                                  Toast.LENGTH_SHORT).show();
                           updateUI();
                       }
                   });
-                  layout.addView(unregBtn);
+                  layout.addView(fakeSwitch);
 
-                  lastCallText = new TextView(this);
-                  lastCallText.setTextSize(14);
-                  lastCallText.setPadding(0, pad, 0, 0);
-                  layout.addView(lastCallText);
+                  debugText = new TextView(this);
+                  debugText.setTextSize(13);
+                  debugText.setPadding(0, pad / 2, 0, 0);
+                  layout.addView(debugText);
 
                   scrollView.addView(layout);
                   setContentView(scrollView);
-                  registerAccount();
-              }
-
-              private void registerAccount() {
-                  if (telecomManager == null) return;
-                  try {
-                      PhoneAccount account = PhoneAccount.builder(accountHandle, "Virtual Line")
-                              .setCapabilities(PhoneAccount.CAPABILITY_CALL_PROVIDER)
-                              .addSupportedUriScheme(PhoneAccount.SCHEME_TEL)
-                              .setShortDescription("Virtual Calling Line")
-                              .build();
-                      telecomManager.registerPhoneAccount(account);
-                      Toast.makeText(this, "Registered! Now enable it in Calling Accounts.", Toast.LENGTH_SHORT).show();
-                  } catch (Exception e) {
-                      Toast.makeText(this, "Register Error: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                  }
                   updateUI();
-              }
-
-              private void openCallingAccounts() {
-                  try {
-                      startActivity(new Intent(TelecomManager.ACTION_CHANGE_PHONE_ACCOUNTS));
-                  } catch (Exception e) {
-                      try {
-                          startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
-                      } catch (Exception ignored) {
-                      }
-                  }
               }
 
               @Override
@@ -364,35 +723,69 @@ jobs:
                   updateUI();
               }
 
-              private void updateUI() {
-                  boolean hasPerm = checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED;
-                  boolean registered = false;
-                  boolean enabled = false;
-                  boolean isDefault = false;
-
-                  if (telecomManager != null) {
-                      try {
-                          PhoneAccount pa = telecomManager.getPhoneAccount(accountHandle);
-                          if (pa != null) {
-                              registered = true;
-                              enabled = pa.isEnabled();
-                          }
-                          if (hasPerm) {
-                              PhoneAccountHandle def = telecomManager.getDefaultOutgoingPhoneAccount(PhoneAccount.SCHEME_TEL);
-                              isDefault = (def != null && accountHandle.equals(def));
-                          }
-                      } catch (Exception ignored) {
+              private void requestDialerRole() {
+                  RoleManager rm = getSystemService(RoleManager.class);
+                  if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+                      if (!rm.isRoleHeld(RoleManager.ROLE_DIALER)) {
+                          Intent intent = rm.createRequestRoleIntent(RoleManager.ROLE_DIALER);
+                          startActivityForResult(intent, REQ_ROLE);
+                      } else {
+                          Toast.makeText(this, "Already Default Phone App!", Toast.LENGTH_SHORT).show();
                       }
+                  } else {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
                   }
+              }
 
-                  SharedPreferences prefs = getSharedPreferences("vline_prefs", MODE_PRIVATE);
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  updateUI();
+              }
+
+              private String getTopCallLogInfo() {
+                  if (checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+                      return "No permission";
+                  }
+                  Cursor c = null;
+                  try {
+                      c = getContentResolver().query(
+                              CallLog.Calls.CONTENT_URI,
+                              new String[]{CallLog.Calls.NUMBER, CallLog.Calls.DURATION, CallLog.Calls.TYPE},
+                              null,
+                              null,
+                              CallLog.Calls.DATE + " DESC"
+                      );
+                      if (c != null && c.moveToFirst()) {
+                          return "Num=" + c.getString(0) + " | Dur=" + c.getLong(1) + "s | Type=" + c.getInt(2);
+                      }
+                  } catch (Exception e) {
+                      return "Err: " + e.getMessage();
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  return "Empty";
+              }
+
+              private void updateUI() {
+                  RoleManager rm = getSystemService(RoleManager.class);
+                  boolean held = rm != null && rm.isRoleHeld(RoleManager.ROLE_DIALER);
+                  boolean hasLog = checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
+                  boolean hasPhone = checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED;
+                  boolean hasOverlay = Settings.canDrawOverlays(this);
+                  boolean on = prefs.getBoolean("enabled", false);
+
                   statusText.setText(
-                          "Phone Permission: " + (hasPerm ? "ALLOWED" : "NOT ALLOWED") +
-                          "\nAccount Registered: " + (registered ? "YES" : "NO") +
-                          "\nEnabled in Calling Accounts: " + (enabled ? "ACTIVE" : "OFF") +
-                          "\nDefault Outgoing Line: " + (isDefault ? "VIRTUAL LINE" : "SIM / ASK")
+                          "Default Phone App: " + (held ? "ACTIVE" : "NOT SET") +
+                          "\nPermissions (Log & Phone): " + ((hasLog && hasPhone) ? "ALLOWED" : "NOT ALLOWED") +
+                          "\nAppear on Top (Samsung): " + (hasOverlay ? "ALLOWED" : "NOT ALLOWED") +
+                          "\nFake Timer Mode: " + (on ? "ON (No Ring)" : "OFF")
                   );
-                  lastCallText.setText("Last Virtual Call: " + prefs.getString("last_call", "None"));
+                  debugText.setText(
+                          "Last Call: " + prefs.getString("last_call", "None") +
+                          "\nLast Log Sync: " + prefs.getString("last_fix", "None") +
+                          "\nTop CallLog DB: " + getTopCallLogInfo()
+                  );
               }
           }
           EOF
@@ -416,7 +809,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VirtualLine-v1
+          name: MockDialer-v4
           path: build_proj/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish APK to Releases
@@ -424,4 +817,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "virtualline-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "VirtualLine v1 (#${{ github.run_number }})" --notes "System-managed ConnectionService virtual calling account"
+          gh release create "mockdialer-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "MockDialer v4 (#${{ github.run_number }})" --notes "In-place Telecom Jio-SIM CallLog duration update + 800ms pre-finish sync hold"
