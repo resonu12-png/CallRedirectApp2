@@ -1,4 +1,4 @@
-name: Build MockDialer v4 APK
+name: Build MockDialer v5 APK
 
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Generate MockDialer v4 Project
+      - name: Generate MockDialer v5 Project
         run: |
           rm -rf build_proj
           mkdir -p build_proj/app/src/main/java/com/custom/mockdialer
@@ -34,7 +34,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "MockDialerV4"
+          rootProject.name = "MockDialerV5"
           include ':app'
           EOF
 
@@ -62,8 +62,8 @@ jobs:
                   applicationId "com.custom.mockdialer"
                   minSdk 29
                   targetSdk 34
-                  versionCode 4
-                  versionName "4.0"
+                  versionCode 5
+                  versionName "5.0"
               }
 
               buildTypes {
@@ -143,7 +143,7 @@ jobs:
           </manifest>
           EOF
 
-          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/CallLogUpdater.java
+          cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/CallLogPatcher.java
           package com.custom.mockdialer;
 
           import android.Manifest;
@@ -153,10 +153,8 @@ jobs:
           import android.content.pm.PackageManager;
           import android.database.Cursor;
           import android.provider.CallLog;
-          import java.util.ArrayList;
-          import java.util.List;
 
-          public class CallLogUpdater {
+          public class CallLogPatcher {
 
               private static String last10(String num) {
                   if (num == null) return "";
@@ -165,28 +163,71 @@ jobs:
                   return d;
               }
 
-              private static String[] findFallbackAccount(Context ctx) {
+              public static long getLatestRowId(Context ctx) {
                   if (ctx.checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
-                      return null;
+                      return -1L;
                   }
                   Cursor c = null;
                   try {
                       c = ctx.getContentResolver().query(
                               CallLog.Calls.CONTENT_URI,
-                              new String[]{
-                                      CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME,
-                                      CallLog.Calls.PHONE_ACCOUNT_ID
-                              },
-                              CallLog.Calls.TYPE + " = ?",
-                              new String[]{String.valueOf(CallLog.Calls.OUTGOING_TYPE)},
-                              CallLog.Calls.DATE + " DESC"
+                              new String[]{CallLog.Calls._ID},
+                              null,
+                              null,
+                              CallLog.Calls._ID + " DESC"
+                      );
+                      if (c != null && c.moveToFirst()) {
+                          return c.getLong(0);
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  return -1L;
+              }
+
+              public static long patchNewTelecomRow(
+                      Context ctx,
+                      String origNumber,
+                      long prevMaxRowId,
+                      long startMs,
+                      long targetDurationSec) {
+
+                  if (origNumber == null || origNumber.trim().isEmpty()) return -1L;
+                  if (ctx.checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) != PackageManager.PERMISSION_GRANTED
+                          || ctx.checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+                      return -1L;
+                  }
+
+                  String targetLast10 = last10(origNumber);
+                  long matchedId = -1L;
+                  long oldDur = -1L;
+
+                  Cursor c = null;
+                  try {
+                      String sel = (prevMaxRowId >= 0L)
+                              ? (CallLog.Calls._ID + " > ?")
+                              : (CallLog.Calls.DATE + " >= ?");
+                      String arg = (prevMaxRowId >= 0L)
+                              ? String.valueOf(prevMaxRowId)
+                              : String.valueOf(startMs - 5000L);
+
+                      c = ctx.getContentResolver().query(
+                              CallLog.Calls.CONTENT_URI,
+                              new String[]{CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.DURATION},
+                              sel,
+                              new String[]{arg},
+                              CallLog.Calls._ID + " DESC"
                       );
                       if (c != null) {
                           while (c.moveToNext()) {
-                              String comp = c.getString(0);
-                              String accId = c.getString(1);
-                              if (comp != null && !comp.isEmpty() && accId != null && !accId.isEmpty()) {
-                                  return new String[]{comp, accId};
+                              long id = c.getLong(0);
+                              String num = c.getString(1);
+                              long dur = c.getLong(2);
+                              if (!targetLast10.isEmpty() && last10(num).equals(targetLast10)) {
+                                  matchedId = id;
+                                  oldDur = dur;
+                                  break;
                               }
                           }
                       }
@@ -194,112 +235,51 @@ jobs:
                   } finally {
                       if (c != null) c.close();
                   }
-                  return null;
+
+                  if (matchedId != -1L) {
+                      try {
+                          if (oldDur != targetDurationSec) {
+                              ContentValues cv = new ContentValues();
+                              cv.put(CallLog.Calls.DURATION, targetDurationSec);
+                              int u = ctx.getContentResolver().update(
+                                      CallLog.Calls.CONTENT_URI,
+                                      cv,
+                                      CallLog.Calls._ID + " = ?",
+                                      new String[]{String.valueOf(matchedId)}
+                              );
+                              long elapsedMs = System.currentTimeMillis() - startMs;
+                              String msg = "Patched row=" + matchedId + " (" + oldDur + "s->" + targetDurationSec + "s) in " + elapsedMs + "ms [u=" + u + "]";
+                              SharedPreferences prefs = ctx.getSharedPreferences("mock_prefs", Context.MODE_PRIVATE);
+                              prefs.edit().putString("last_fix", msg).commit();
+                          }
+                          return matchedId;
+                      } catch (Exception e) {
+                          SharedPreferences prefs = ctx.getSharedPreferences("mock_prefs", Context.MODE_PRIVATE);
+                          prefs.edit().putString("last_fix", "Update Err: " + e.getMessage()).commit();
+                      }
+                  }
+                  return -1L;
               }
 
-              public static String commitDuration(
-                      Context ctx,
-                      String origNumber,
-                      long startMs,
-                      long durationSec,
-                      String accComp,
-                      String accId) {
-
-                  if (origNumber == null || origNumber.trim().isEmpty()) return "Empty number";
+              public static void insertFallbackRow(Context ctx, String origNumber, long startMs, long targetDurationSec) {
+                  if (origNumber == null || origNumber.trim().isEmpty()) return;
                   if (ctx.checkSelfPermission(Manifest.permission.WRITE_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
-                      return "No WRITE_CALL_LOG permission";
+                      return;
                   }
-
-                  boolean canRead = ctx.checkSelfPermission(Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
-                  String targetLast10 = last10(origNumber);
-                  long primaryRowId = -1;
-                  List<Long> duplicateIds = new ArrayList<>();
-
-                  if (canRead && !targetLast10.isEmpty()) {
-                      Cursor c = null;
-                      try {
-                          c = ctx.getContentResolver().query(
-                                  CallLog.Calls.CONTENT_URI,
-                                  new String[]{CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.DATE},
-                                  CallLog.Calls.DATE + " >= ?",
-                                  new String[]{String.valueOf(startMs - 15000L)},
-                                  CallLog.Calls.DATE + " DESC"
-                          );
-                          if (c != null) {
-                              while (c.moveToNext()) {
-                                  long id = c.getLong(0);
-                                  String num = c.getString(1);
-                                  if (last10(num).equals(targetLast10)) {
-                                      if (primaryRowId == -1) {
-                                          primaryRowId = id;
-                                      } else {
-                                          duplicateIds.add(id);
-                                      }
-                                  }
-                              }
-                          }
-                      } catch (Exception ignored) {
-                      } finally {
-                          if (c != null) c.close();
-                      }
-                  }
-
-                  String resultMsg;
                   try {
-                      if (primaryRowId != -1) {
-                          // Update Telecom's own Jio-SIM row in-place so account metadata stays intact
-                          ContentValues cv = new ContentValues();
-                          cv.put(CallLog.Calls.DURATION, durationSec);
-                          cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
-                          cv.put(CallLog.Calls.NEW, 1);
-                          int updated = ctx.getContentResolver().update(
-                                  CallLog.Calls.CONTENT_URI,
-                                  cv,
-                                  CallLog.Calls._ID + " = ?",
-                                  new String[]{String.valueOf(primaryRowId)}
-                          );
-                          for (Long dupId : duplicateIds) {
-                              ctx.getContentResolver().delete(
-                                      CallLog.Calls.CONTENT_URI,
-                                      CallLog.Calls._ID + " = ?",
-                                      new String[]{String.valueOf(dupId)}
-                              );
-                          }
-                          resultMsg = origNumber + " -> " + durationSec + "s (in-place row=" + primaryRowId + ", u=" + updated + ")";
-                      } else {
-                          if (accComp == null || accId == null) {
-                              String[] fallback = findFallbackAccount(ctx);
-                              if (fallback != null) {
-                                  accComp = fallback[0];
-                                  accId = fallback[1];
-                              }
-                          }
-                          ContentValues cv = new ContentValues();
-                          cv.put(CallLog.Calls.NUMBER, origNumber);
-                          cv.put(CallLog.Calls.DATE, startMs + 500L);
-                          cv.put(CallLog.Calls.DURATION, durationSec);
-                          cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
-                          cv.put(CallLog.Calls.NEW, 1);
-                          if (accComp != null && accId != null) {
-                              cv.put(CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME, accComp);
-                              cv.put(CallLog.Calls.PHONE_ACCOUNT_ID, accId);
-                          }
-                          try {
-                              ctx.getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
-                          } catch (Exception e) {
-                              cv.remove(CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME);
-                              cv.remove(CallLog.Calls.PHONE_ACCOUNT_ID);
-                              ctx.getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
-                          }
-                          resultMsg = origNumber + " -> " + durationSec + "s (inserted fresh)";
-                      }
+                      ContentValues cv = new ContentValues();
+                      cv.put(CallLog.Calls.NUMBER, origNumber);
+                      cv.put(CallLog.Calls.DATE, startMs);
+                      cv.put(CallLog.Calls.DURATION, targetDurationSec);
+                      cv.put(CallLog.Calls.TYPE, CallLog.Calls.OUTGOING_TYPE);
+                      cv.put(CallLog.Calls.NEW, 1);
+                      ctx.getContentResolver().insert(CallLog.Calls.CONTENT_URI, cv);
+                      SharedPreferences prefs = ctx.getSharedPreferences("mock_prefs", Context.MODE_PRIVATE);
+                      prefs.edit().putString("last_fix", "Inserted fresh " + origNumber + " (" + targetDurationSec + "s)").commit();
                   } catch (Exception e) {
-                      resultMsg = "Err: " + e.getMessage();
+                      SharedPreferences prefs = ctx.getSharedPreferences("mock_prefs", Context.MODE_PRIVATE);
+                      prefs.edit().putString("last_fix", "Insert Err: " + e.getMessage()).commit();
                   }
-
-                  SharedPreferences prefs = ctx.getSharedPreferences("mock_prefs", Context.MODE_PRIVATE);
-                  prefs.edit().putString("last_fix", resultMsg).commit();
-                  return resultMsg;
               }
           }
           EOF
@@ -307,12 +287,16 @@ jobs:
           cat << 'EOF' > build_proj/app/src/main/java/com/custom/mockdialer/MyInCallService.java
           package com.custom.mockdialer;
 
+          import android.content.Context;
           import android.content.Intent;
           import android.content.SharedPreferences;
+          import android.database.ContentObserver;
           import android.net.Uri;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.provider.CallLog;
           import android.telecom.Call;
           import android.telecom.InCallService;
-          import android.telecom.PhoneAccountHandle;
           import java.text.SimpleDateFormat;
           import java.util.Date;
           import java.util.Locale;
@@ -321,6 +305,58 @@ jobs:
 
               public static Call activeRealCall = null;
 
+              private void startInstantCallLogWatcher(
+                      final Context appCtx,
+                      final String number,
+                      final long prevMaxId,
+                      final long startMs,
+                      final long targetSec) {
+
+                  final HandlerThread ht = new HandlerThread("CallLogPatchWatcher");
+                  ht.start();
+                  final Handler bgHandler = new Handler(ht.getLooper());
+
+                  final ContentObserver observer = new ContentObserver(bgHandler) {
+                      @Override
+                      public void onChange(boolean selfChange) {
+                          CallLogPatcher.patchNewTelecomRow(appCtx, number, prevMaxId, startMs, targetSec);
+                      }
+
+                      @Override
+                      public void onChange(boolean selfChange, Uri uri) {
+                          CallLogPatcher.patchNewTelecomRow(appCtx, number, prevMaxId, startMs, targetSec);
+                      }
+                  };
+
+                  try {
+                      appCtx.getContentResolver().registerContentObserver(
+                              CallLog.Calls.CONTENT_URI, true, observer);
+                  } catch (Exception ignored) {
+                  }
+
+                  // Rapid backup checks in case Telecom delays the insert notification
+                  long[] delays = new long[]{50L, 120L, 250L, 450L, 750L, 1200L};
+                  for (long d : delays) {
+                      bgHandler.postDelayed(new Runnable() {
+                          @Override
+                          public void run() {
+                              CallLogPatcher.patchNewTelecomRow(appCtx, number, prevMaxId, startMs, targetSec);
+                          }
+                      }, d);
+                  }
+
+                  bgHandler.postDelayed(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              appCtx.getContentResolver().unregisterContentObserver(observer);
+                          } catch (Exception ignored) {
+                          }
+                          ht.quitSafely();
+                      }
+                  }, 2500L);
+              }
+
               @Override
               public void onCallAdded(Call call) {
                   super.onCallAdded(call);
@@ -328,22 +364,14 @@ jobs:
 
                   SharedPreferences prefs = getSharedPreferences("mock_prefs", MODE_PRIVATE);
                   boolean fakeEnabled = prefs.getBoolean("enabled", false);
+                  long targetSec = prefs.getLong("preset_sec", 25L);
+                  if (targetSec < 1L) targetSec = 25L;
 
                   String number = "Unknown";
-                  String accComp = null;
-                  String accId = null;
-
-                  if (call.getDetails() != null) {
-                      Uri handle = call.getDetails().getHandle();
-                      if (handle != null && handle.getSchemeSpecificPart() != null) {
-                          number = handle.getSchemeSpecificPart().replaceAll("\\s+", "");
-                      }
-                      PhoneAccountHandle pah = call.getDetails().getAccountHandle();
-                      if (pah != null) {
-                          if (pah.getComponentName() != null) {
-                              accComp = pah.getComponentName().flattenToString();
-                          }
-                          accId = pah.getId();
+                  if (call.getDetails() != null && call.getDetails().getHandle() != null) {
+                      String ssp = call.getDetails().getHandle().getSchemeSpecificPart();
+                      if (ssp != null && !ssp.trim().isEmpty()) {
+                          number = ssp.replaceAll("\\s+", "");
                       }
                   }
 
@@ -351,13 +379,20 @@ jobs:
                   String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
 
                   if (fakeEnabled) {
-                      // Drop cellular call immediately before ringing customer
+                      long prevMaxId = CallLogPatcher.getLatestRowId(getApplicationContext());
+                      prefs.edit()
+                              .putString("last_call", timeStr + " | INSTANT | " + number + " (" + targetSec + "s)")
+                              .putString("last_fix", "Waiting for Telecom row...")
+                              .commit();
+
+                      // Register watcher BEFORE disconnect so we catch Telecom's 0s insert immediately
+                      startInstantCallLogWatcher(getApplicationContext(), number, prevMaxId, startMs, targetSec);
+
                       try {
                           call.disconnect();
                       } catch (Exception ignored) {
                       }
                       activeRealCall = null;
-                      prefs.edit().putString("last_call", timeStr + " | FAKE | " + number).commit();
                   } else {
                       activeRealCall = call;
                       prefs.edit().putString("last_call", timeStr + " | REAL | " + number).commit();
@@ -367,9 +402,8 @@ jobs:
                   i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                   i.putExtra("number", number);
                   i.putExtra("start_ms", startMs);
+                  i.putExtra("target_sec", targetSec);
                   i.putExtra("is_fake", fakeEnabled);
-                  i.putExtra("acc_comp", accComp);
-                  i.putExtra("acc_id", accId);
                   try {
                       startActivity(i);
                   } catch (Exception ignored) {
@@ -390,6 +424,7 @@ jobs:
           package com.custom.mockdialer;
 
           import android.app.Activity;
+          import android.content.SharedPreferences;
           import android.graphics.Color;
           import android.os.Bundle;
           import android.os.Handler;
@@ -401,32 +436,30 @@ jobs:
           import android.widget.LinearLayout;
           import android.widget.TextView;
           import java.util.Locale;
-          import java.util.concurrent.Executors;
 
           public class FakeCallActivity extends Activity {
 
               private final Handler handler = new Handler(Looper.getMainLooper());
               private String number;
               private long startMs;
+              private long targetSec;
               private boolean isFake;
-              private String accComp;
-              private String accId;
-              private boolean ending = false;
-
               private TextView timerText;
               private TextView statusText;
-              private Button endBtn;
               private Call.Callback realCallCallback;
 
-              private final Runnable ticker = new Runnable() {
+              private final Runnable statusPoller = new Runnable() {
                   @Override
                   public void run() {
-                      if (ending) return;
-                      long sec = Math.max(0L, (System.currentTimeMillis() - startMs) / 1000L);
-                      long m = sec / 60;
-                      long s = sec % 60;
-                      timerText.setText(String.format(Locale.US, "%02d:%02d", m, s));
-                      handler.postDelayed(this, 500);
+                      SharedPreferences prefs = getSharedPreferences("mock_prefs", MODE_PRIVATE);
+                      if (isFake) {
+                          statusText.setText(prefs.getString("last_fix", "Patching Call Log..."));
+                          handler.postDelayed(this, 200);
+                      } else {
+                          long sec = Math.max(0L, (System.currentTimeMillis() - startMs) / 1000L);
+                          timerText.setText(String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60));
+                          handler.postDelayed(this, 500);
+                      }
                   }
               };
 
@@ -437,9 +470,8 @@ jobs:
                   number = getIntent().getStringExtra("number");
                   if (number == null) number = "Unknown";
                   startMs = getIntent().getLongExtra("start_ms", System.currentTimeMillis());
+                  targetSec = getIntent().getLongExtra("target_sec", 25L);
                   isFake = getIntent().getBooleanExtra("is_fake", true);
-                  accComp = getIntent().getStringExtra("acc_comp");
-                  accId = getIntent().getStringExtra("acc_id");
 
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
@@ -449,7 +481,7 @@ jobs:
                   root.setPadding(pad, pad, pad, pad);
 
                   TextView badge = new TextView(this);
-                  badge.setText(isFake ? "FAKE TIMER (NO RING)" : "REAL CALL");
+                  badge.setText(isFake ? "INSTANT CALL LOG PATCH (v5)" : "REAL CALL");
                   badge.setTextColor(isFake ? Color.parseColor("#4ADE80") : Color.parseColor("#60A5FA"));
                   badge.setTextSize(14);
                   badge.setGravity(Gravity.CENTER);
@@ -464,23 +496,23 @@ jobs:
                   root.addView(numView);
 
                   timerText = new TextView(this);
-                  timerText.setText("00:00");
+                  timerText.setText(isFake ? ("Target: " + targetSec + "s") : "00:00");
                   timerText.setTextColor(Color.parseColor("#E2E8F0"));
-                  timerText.setTextSize(42);
+                  timerText.setTextSize(34);
                   timerText.setGravity(Gravity.CENTER);
                   timerText.setPadding(0, 0, 0, pad / 2);
                   root.addView(timerText);
 
                   statusText = new TextView(this);
-                  statusText.setText(isFake ? "Wait 15-20s, then tap End Call" : "Call in progress...");
+                  statusText.setText(isFake ? "Patching Telecom row..." : "Call in progress...");
                   statusText.setTextColor(Color.parseColor("#94A3B8"));
                   statusText.setTextSize(14);
                   statusText.setGravity(Gravity.CENTER);
                   statusText.setPadding(0, 0, 0, pad);
                   root.addView(statusText);
 
-                  endBtn = new Button(this);
-                  endBtn.setText("END CALL");
+                  Button endBtn = new Button(this);
+                  endBtn.setText(isFake ? "RETURN TO FSM" : "END CALL");
                   endBtn.setTextColor(Color.WHITE);
                   endBtn.setBackgroundColor(Color.parseColor("#DC2626"));
                   endBtn.setTextSize(18);
@@ -488,15 +520,31 @@ jobs:
                   endBtn.setOnClickListener(new View.OnClickListener() {
                       @Override
                       public void onClick(View v) {
-                          handleEndCall();
+                          if (!isFake && MyInCallService.activeRealCall != null) {
+                              try {
+                                  MyInCallService.activeRealCall.disconnect();
+                              } catch (Exception ignored) {
+                              }
+                          }
+                          finishAndRemoveTask();
                       }
                   });
                   root.addView(endBtn);
 
                   setContentView(root);
-                  handler.post(ticker);
+                  handler.post(statusPoller);
 
-                  if (!isFake && MyInCallService.activeRealCall != null) {
+                  if (isFake) {
+                      // Auto-return to Jio FSM after 1.6s once instant patch is committed
+                      handler.postDelayed(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (!isFinishing()) {
+                                  finishAndRemoveTask();
+                              }
+                          }
+                      }, 1600L);
+                  } else if (MyInCallService.activeRealCall != null) {
                       realCallCallback = new Call.Callback() {
                           @Override
                           public void onStateChanged(Call call, int state) {
@@ -507,52 +555,6 @@ jobs:
                       };
                       MyInCallService.activeRealCall.registerCallback(realCallCallback);
                   }
-              }
-
-              private void handleEndCall() {
-                  if (ending) return;
-                  ending = true;
-                  handler.removeCallbacks(ticker);
-                  endBtn.setEnabled(false);
-
-                  if (!isFake) {
-                      if (MyInCallService.activeRealCall != null) {
-                          try {
-                              MyInCallService.activeRealCall.disconnect();
-                          } catch (Exception ignored) {
-                          }
-                      }
-                      finishAndRemoveTask();
-                      return;
-                  }
-
-                  final long elapsedSec = Math.max(1L, (System.currentTimeMillis() - startMs) / 1000L);
-                  statusText.setText("Syncing " + elapsedSec + "s to Call Log...");
-
-                  Executors.newSingleThreadExecutor().execute(new Runnable() {
-                      @Override
-                      public void run() {
-                          try {
-                              // Update Telecom's Jio-SIM row in-place and wait for DB commit before returning to Jio FSM
-                              CallLogUpdater.commitDuration(getApplicationContext(), number, startMs, elapsedSec, accComp, accId);
-                              Thread.sleep(400);
-                              CallLogUpdater.commitDuration(getApplicationContext(), number, startMs, elapsedSec, accComp, accId);
-                              Thread.sleep(400);
-                          } catch (Exception ignored) {
-                          }
-                          handler.post(new Runnable() {
-                              @Override
-                              public void run() {
-                                  finishAndRemoveTask();
-                              }
-                          });
-                      }
-                  });
-              }
-
-              @Override
-              public void onBackPressed() {
-                  handleEndCall();
               }
 
               @Override
@@ -583,9 +585,11 @@ jobs:
           import android.os.Bundle;
           import android.provider.CallLog;
           import android.provider.Settings;
+          import android.text.InputType;
           import android.view.View;
           import android.widget.Button;
           import android.widget.CompoundButton;
+          import android.widget.EditText;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
           import android.widget.Switch;
@@ -602,6 +606,7 @@ jobs:
               private SharedPreferences prefs;
               private TextView statusText;
               private TextView debugText;
+              private EditText secInput;
               private Switch fakeSwitch;
 
               @Override
@@ -609,7 +614,6 @@ jobs:
                   super.onCreate(savedInstanceState);
                   prefs = getSharedPreferences("mock_prefs", MODE_PRIVATE);
 
-                  // If launched via ACTION_DIAL / tel: while Fake Mode is ON, open FakeCallActivity directly
                   Intent incoming = getIntent();
                   if (incoming != null && incoming.getData() != null
                           && "tel".equalsIgnoreCase(incoming.getData().getScheme())
@@ -617,12 +621,16 @@ jobs:
                       String num = incoming.getData().getSchemeSpecificPart();
                       if (num != null && !num.trim().isEmpty()) {
                           num = num.replaceAll("\\s+", "");
+                          long targetSec = prefs.getLong("preset_sec", 25L);
+                          long now = System.currentTimeMillis();
                           String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
                           prefs.edit().putString("last_call", timeStr + " | DIAL | " + num).commit();
+                          CallLogPatcher.insertFallbackRow(getApplicationContext(), num, now, targetSec);
                           Intent f = new Intent(this, FakeCallActivity.class);
                           f.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                           f.putExtra("number", num);
-                          f.putExtra("start_ms", System.currentTimeMillis());
+                          f.putExtra("start_ms", now);
+                          f.putExtra("target_sec", targetSec);
                           f.putExtra("is_fake", true);
                           startActivity(f);
                           finish();
@@ -637,7 +645,7 @@ jobs:
                   layout.setPadding(pad, pad, pad, pad);
 
                   TextView title = new TextView(this);
-                  title.setText("Mock Dialer v4 (Samsung Fix)");
+                  title.setText("Mock Dialer v5 (Instant Patch)");
                   title.setTextSize(21);
                   title.setPadding(0, 0, 0, pad / 2);
                   layout.addView(title);
@@ -684,22 +692,39 @@ jobs:
                   });
                   layout.addView(overlayBtn);
 
+                  TextView secLabel = new TextView(this);
+                  secLabel.setText("\n4. Target Duration (seconds):");
+                  secLabel.setTextSize(15);
+                  layout.addView(secLabel);
+
+                  secInput = new EditText(this);
+                  secInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  secInput.setText(String.valueOf(prefs.getLong("preset_sec", 25L)));
+                  layout.addView(secInput);
+
                   fakeSwitch = new Switch(this);
-                  fakeSwitch.setText("4. Instant Fake Timer (No Call)");
+                  fakeSwitch.setText("5. Instant Patch Mode (No Call)");
                   fakeSwitch.setTextSize(16);
                   fakeSwitch.setPadding(0, pad / 2, 0, pad / 2);
                   fakeSwitch.setChecked(prefs.getBoolean("enabled", false));
                   fakeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                       @Override
                       public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                          prefs.edit().putBoolean("enabled", isChecked).commit();
-                          Toast.makeText(MainActivity.this,
-                                  isChecked ? "Fake Timer ON" : "Fake Timer OFF (Real Calls)",
-                                  Toast.LENGTH_SHORT).show();
-                          updateUI();
+                          saveCurrentSettings(isChecked);
                       }
                   });
                   layout.addView(fakeSwitch);
+
+                  Button saveBtn = new Button(this);
+                  saveBtn.setText("Save Settings");
+                  saveBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          saveCurrentSettings(fakeSwitch.isChecked());
+                          Toast.makeText(MainActivity.this, "Saved!", Toast.LENGTH_SHORT).show();
+                      }
+                  });
+                  layout.addView(saveBtn);
 
                   debugText = new TextView(this);
                   debugText.setTextSize(13);
@@ -708,6 +733,20 @@ jobs:
 
                   scrollView.addView(layout);
                   setContentView(scrollView);
+                  updateUI();
+              }
+
+              private void saveCurrentSettings(boolean enabled) {
+                  long sec = 25L;
+                  try {
+                      sec = Long.parseLong(secInput.getText().toString().trim());
+                      if (sec < 1L) sec = 25L;
+                  } catch (Exception ignored) {
+                  }
+                  prefs.edit()
+                          .putLong("preset_sec", sec)
+                          .putBoolean("enabled", enabled)
+                          .commit();
                   updateUI();
               }
 
@@ -751,13 +790,13 @@ jobs:
                   try {
                       c = getContentResolver().query(
                               CallLog.Calls.CONTENT_URI,
-                              new String[]{CallLog.Calls.NUMBER, CallLog.Calls.DURATION, CallLog.Calls.TYPE},
+                              new String[]{CallLog.Calls._ID, CallLog.Calls.NUMBER, CallLog.Calls.DURATION, CallLog.Calls.TYPE},
                               null,
                               null,
-                              CallLog.Calls.DATE + " DESC"
+                              CallLog.Calls._ID + " DESC"
                       );
                       if (c != null && c.moveToFirst()) {
-                          return "Num=" + c.getString(0) + " | Dur=" + c.getLong(1) + "s | Type=" + c.getInt(2);
+                          return "ID=" + c.getLong(0) + " | Num=" + c.getString(1) + " | Dur=" + c.getLong(2) + "s | Type=" + c.getInt(3);
                       }
                   } catch (Exception e) {
                       return "Err: " + e.getMessage();
@@ -774,16 +813,17 @@ jobs:
                   boolean hasPhone = checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED;
                   boolean hasOverlay = Settings.canDrawOverlays(this);
                   boolean on = prefs.getBoolean("enabled", false);
+                  long sec = prefs.getLong("preset_sec", 25L);
 
                   statusText.setText(
                           "Default Phone App: " + (held ? "ACTIVE" : "NOT SET") +
                           "\nPermissions (Log & Phone): " + ((hasLog && hasPhone) ? "ALLOWED" : "NOT ALLOWED") +
                           "\nAppear on Top (Samsung): " + (hasOverlay ? "ALLOWED" : "NOT ALLOWED") +
-                          "\nFake Timer Mode: " + (on ? "ON (No Ring)" : "OFF")
+                          "\nInstant Patch Mode: " + (on ? "ON (" + sec + "s)" : "OFF")
                   );
                   debugText.setText(
                           "Last Call: " + prefs.getString("last_call", "None") +
-                          "\nLast Log Sync: " + prefs.getString("last_fix", "None") +
+                          "\nPatch Status: " + prefs.getString("last_fix", "None") +
                           "\nTop CallLog DB: " + getTopCallLogInfo()
                   );
               }
@@ -809,7 +849,7 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MockDialer-v4
+          name: MockDialer-v5
           path: build_proj/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Publish APK to Releases
@@ -817,4 +857,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "mockdialer-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "MockDialer v4 (#${{ github.run_number }})" --notes "In-place Telecom Jio-SIM CallLog duration update + 800ms pre-finish sync hold"
+          gh release create "mockdialer-v${{ github.run_number }}" build_proj/app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "MockDialer v5 (#${{ github.run_number }})" --notes "Instant ContentObserver CallLog duration patch at disconnect time"
